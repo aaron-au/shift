@@ -71,6 +71,10 @@ engine/     Streaming data plane (M1, done — see docs/bench-M1.md for proven n
               the instant its lifetime ends, so a reader/operator that retains across
               batches fails its own existing assertions. `record.(*Batch).Poison()` is the
               primitive — it scribbles AND releases, because reuse alone hides the bug
+  payloadtest/ error-message payload gate (TC-036). `AssertFree(t, err, marker)` fails if an
+              error quotes the data it rejected — and fails on a NIL error, so a case whose
+              input was quietly accepted cannot pass while asserting nothing. Catches
+              truncated echoes: clipping a leaky error is not a fix
   leaktest/   stdlib-only goroutine-leak detector (TC-001). `TestMain(m) { leaktest.Main(m) }`
               fails a package whose tests leave goroutines running. Identity diff, not a
               denylist. NOT goleak: engine + gateway go.mod are zero-dependency by doctrine,
@@ -158,7 +162,8 @@ PLAN.md     Rebuild milestones.
 - No `map[string]interface{}` on any hot path; build values via `record.Builder` into a batch.
 - Operators mutate the flowing batch in place (they share its allocators); blocking operators (aggregate) account state via `mem.Governor` and spill to `spill.Store` when `TryReserve` fails.
 - Paths (`record.ParsePath`) compile once at pipeline build, never per record.
-- Connector actions mirror the same contracts (`sdk.SourceAction`/`SinkAction`); the spawn contract is two env vars (`SHIFT_CONNECTOR_SOCKET`, `SHIFT_CONNECTOR_TOKEN`) and every RPC carries the token. Dependency direction: connectors → sdk → engine; engine stays stdlib-only. The hub imports only `pkg/flowdoc` + `pkg/consign` (+ `engine/record` for path validation, `go-oidc` and `robfig/cron` as vetted control-plane deps) — it must never import stream/sdk or touch payload data.
+- **An error never quotes the value it rejected** (`engine/record/parseerr.go`, TC-036): name the field, row, column and wanted kind. Engine errors reach the hub's durable `tasks.error` via the runner's report, and the hub holds no payload (ADR-0016). Same rule for connector errors — status yes, response body no. The value belongs in the ADR-0014 sampler. Gate: `engine/payloadtest`.
+- Connector actions mirror the same contracts (`sdk.SourceAction`/`SinkAction`); the spawn contract is two env vars (`SHIFT_CONNECTOR_SOCKET`, `SHIFT_CONNECTOR_TOKEN`) and every RPC carries the token. The child's environment is an **allowlist**, never `os.Environ()` (`sdk/host/env.go`): signing says who published a connector, not what it may read, so the runner's `SHIFT_HUB_*` credentials never cross. Pass a value deliberately via `host.LaunchOptions.Env`; deployments open ambient cloud identity with `SHIFT_CONNECTOR_ENV_ALLOW` (non-`SHIFT_` names only). Dependency direction: connectors → sdk → engine; engine stays stdlib-only. The hub imports only `pkg/flowdoc` + `pkg/consign` (+ `engine/record` for path validation, `go-oidc` and `robfig/cron` as vetted control-plane deps) — it must never import stream/sdk or touch payload data.
 - Hub tasks are at-least-once: any sink with side effects must honor the injected `idempotency_key` (stable across re-dispatched attempts). Results from a runner whose lease expired are rejected (409) — never "fix" that by loosening the `leased_by` check.
 
 ## Lessons already paid for (don't relearn)

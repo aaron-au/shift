@@ -19,14 +19,18 @@ import (
 func Connector() sdk.Connector {
 	return sdk.Connector{
 		Name:    "http",
-		Version: "0.2.0",
-		// behaviour-change, not compatible: the config only GAINED an optional
-		// field, but the connector no longer lets the transport inflate a gzip
-		// response without limit. A response that used to stream now fails if
-		// it inflates past max_decompression_ratio (default 100x), and a
-		// Content-Encoding we never offered is refused instead of being handed
-		// to the parser. Same config, different behaviour — which is exactly
-		// what this class is for (ADR-0047).
+		Version: "0.3.0",
+		// behaviour-change, not compatible, on two counts. The config only
+		// GAINED an optional field, but (a) the connector no longer lets the
+		// transport inflate a gzip response without limit — a response that
+		// used to stream now fails if it inflates past
+		// max_decompression_ratio (default 100x), and a Content-Encoding we
+		// never offered is refused instead of being handed to the parser; and
+		// (b) a non-2xx error no longer quotes the response BODY, only the
+		// status. That body is payload and this error is stored durably by the
+		// hub, which never holds payload (ADR-0016, TC-036). Same config,
+		// different behaviour — which is exactly what this class is for
+		// (ADR-0047).
 		Compat: "behaviour-change",
 		Meta: &sdk.ConnectorMeta{
 			Description: "Stream records from an HTTP GET (NDJSON) and POST records to an HTTP endpoint. SSRF-guarded.",

@@ -3,7 +3,6 @@ package httpconn
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -59,15 +58,15 @@ func (s *getSource) Next(ctx context.Context) (*record.Batch, error) {
 			return nil, fmt.Errorf("http: get %s: %w", s.cfg.URL, err)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			// Decode before excerpting so a gzipped error page is readable, but
-			// keep the 4 KiB cap on the DECODED bytes — the excerpt must stay
-			// small whatever the encoding.
-			var body []byte
-			if dec, _, derr := s.cfg.decodeBody(resp); derr == nil {
-				body, _ = io.ReadAll(io.LimitReader(dec, 4<<10))
-			}
+			// The status is metadata and is reported; the BODY is not, however
+			// useful it looks. An error body routinely echoes the record that
+			// was rejected ("invalid email: bob@example.com"), and this error
+			// becomes the runner's execution report, which the hub stores
+			// durably — and the hub never holds payload (ADR-0016). Same rule
+			// as engine/record/parseerr.go and the starlark backtrace
+			// (ADR-0052 §8).
 			_ = resp.Body.Close()
-			return nil, fmt.Errorf("http: get %s: status %d: %.200s", s.cfg.URL, resp.StatusCode, body)
+			return nil, fmt.Errorf("http: get %s: status %d", s.cfg.URL, resp.StatusCode)
 		}
 		body, bounded, err := s.cfg.decodeBody(resp)
 		if err != nil {

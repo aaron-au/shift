@@ -1,7 +1,6 @@
 package record
 
 import (
-	"fmt"
 	"strconv"
 	"time"
 )
@@ -197,7 +196,7 @@ func (v Value) Text() string {
 func ParseTimestamp(s []byte) (Value, error) {
 	t, err := time.Parse(time.RFC3339Nano, string(s))
 	if err != nil {
-		return Value{}, fmt.Errorf("not an RFC 3339 timestamp: %q", s)
+		return Value{}, ErrNotTimestamp
 	}
 	return TimestampAt(t), nil
 }
@@ -206,7 +205,7 @@ func ParseTimestamp(s []byte) (Value, error) {
 func ParseDate(s []byte) (Value, error) {
 	t, err := time.Parse(dateLayout, string(s))
 	if err != nil {
-		return Value{}, fmt.Errorf("not a YYYY-MM-DD date: %q", s)
+		return Value{}, ErrNotDate
 	}
 	return DateAt(t), nil
 }
@@ -216,7 +215,7 @@ func ParseTimeOfDay(s []byte) (Value, error) {
 	t, err := time.Parse(timeLayout, string(s))
 	if err != nil {
 		if t, err = time.Parse("15:04:05.999999999", string(s)); err != nil {
-			return Value{}, fmt.Errorf("not an HH:MM:SS time: %q", s)
+			return Value{}, ErrNotTime
 		}
 	}
 	h, m, sec := t.Clock()

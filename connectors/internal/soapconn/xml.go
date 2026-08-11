@@ -175,11 +175,20 @@ func soapFault(fault *xmlNode) error {
 			reason = textOfChild(r, "Text")
 		}
 	}
+	// The CODE is reported and the REASON is not, which is the payload rule
+	// applied to a place where it costs something real (ADR-0016; see
+	// engine/record/parseerr.go). A faultcode is a QName from a fixed
+	// taxonomy — soap:Client, env:Sender — and identifies no data. A
+	// faultstring is free text written by the remote system, and the reason a
+	// service rejects a record is routinely the record: "invalid customer id
+	// 4471-88". Since this error becomes the runner's execution report and
+	// the hub stores that durably, a reason cannot be distinguished from a
+	// leak at the moment it has to be decided, so it is dropped.
 	switch {
 	case code != "" && reason != "":
-		return fmt.Errorf("soap: fault %s: %s", code, reason)
+		return fmt.Errorf("soap: fault %s (reason withheld: it is response data)", code)
 	case reason != "":
-		return fmt.Errorf("soap: fault: %s", reason)
+		return errors.New("soap: fault (reason withheld: it is response data)")
 	case code != "":
 		return fmt.Errorf("soap: fault %s", code)
 	default:

@@ -118,6 +118,10 @@ func (p *Pipeline) Coerce(rules ...CoerceRule) *Pipeline {
 	})
 }
 
+// coerceValue converts one value to the requested kind. A failure names the
+// kind and never the value: the value is payload, and this error is wrapped
+// with the field name by the caller and reported to the hub, which never
+// holds payload. record/parseerr.go carries the full reasoning.
 func coerceValue(bld *record.Builder, v record.Value, to record.Kind) (record.Value, error) {
 	if v.IsNull() || v.Kind() == to {
 		return v, nil
@@ -134,7 +138,7 @@ func coerceValue(bld *record.Builder, v record.Value, to record.Kind) (record.Va
 		case record.KindString:
 			n, err := strconv.ParseInt(v.String(), 10, 64)
 			if err != nil {
-				return record.Value{}, fmt.Errorf("cannot parse %q as int", v.String())
+				return record.Value{}, record.ErrNotInt
 			}
 			return record.Int(n), nil
 		case record.KindBool:
@@ -150,7 +154,7 @@ func coerceValue(bld *record.Builder, v record.Value, to record.Kind) (record.Va
 		case record.KindString:
 			f, err := strconv.ParseFloat(v.String(), 64)
 			if err != nil {
-				return record.Value{}, fmt.Errorf("cannot parse %q as float", v.String())
+				return record.Value{}, record.ErrNotFloat
 			}
 			return record.Float(f), nil
 		}
@@ -174,7 +178,7 @@ func coerceValue(bld *record.Builder, v record.Value, to record.Kind) (record.Va
 			text := strconv.AppendFloat(buf[:0], v.Float(), 'f', -1, 64)
 			d, err := record.ParseDecimal(text)
 			if err != nil {
-				return record.Value{}, fmt.Errorf("cannot represent %v as a decimal: %w", v.Float(), err)
+				return record.Value{}, fmt.Errorf("cannot represent this float as a decimal: %w", err)
 			}
 			return d, nil
 		}
@@ -214,7 +218,7 @@ func coerceValue(bld *record.Builder, v record.Value, to record.Kind) (record.Va
 			case "false", "0":
 				return record.Bool(false), nil
 			}
-			return record.Value{}, fmt.Errorf("cannot parse %q as bool", v.String())
+			return record.Value{}, record.ErrNotBool
 		}
 	case record.KindString:
 		bld.BeginList() // scratch container so the builder owns the arena copy

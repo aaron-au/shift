@@ -193,21 +193,11 @@ func (r *Reader) checkLength(rec []byte) ([]byte, error) {
 		// silently dropping it would hide a layout that has drifted.
 		if extra := bytes.TrimRight(rec[r.layout.length:], " "); len(extra) > 0 {
 			return nil, fmt.Errorf("fixedw: row %d is %d bytes, layout accounts for %d, "+
-				"and the remainder is not padding (%q)", r.row, len(rec), r.layout.length, clip(extra))
+				"and the remaining %d bytes are not padding", r.row, len(rec), r.layout.length, len(extra))
 		}
 		return rec[:r.layout.length], nil
 	}
 	return rec, nil
-}
-
-// clip bounds a byte snippet used in an error message, so a malformed file
-// cannot put a whole record into a log line.
-func clip(b []byte) []byte {
-	const max = 24
-	if len(b) > max {
-		return b[:max]
-	}
-	return b
 }
 
 // Next returns the next batch, or io.EOF when input is exhausted.
@@ -274,13 +264,13 @@ func (r *Reader) cell(bld *record.Builder, i int, c Column, raw []byte) error {
 	case TypeInt:
 		n, err := strconv.ParseInt(string(cell), 10, 64)
 		if err != nil {
-			return fmt.Errorf("not an int: %q", cell)
+			return record.ErrNotInt
 		}
 		bld.Int(n)
 	case TypeFloat:
 		f, err := strconv.ParseFloat(string(cell), 64)
 		if err != nil {
-			return fmt.Errorf("not a float: %q", cell)
+			return record.ErrNotFloat
 		}
 		bld.Float(f)
 	case TypeBool:
@@ -290,7 +280,7 @@ func (r *Reader) cell(bld *record.Builder, i int, c Column, raw []byte) error {
 		case "N", "n", "F", "f", "0", "false", "FALSE", "False":
 			bld.Bool(false)
 		default:
-			return fmt.Errorf("not a bool: %q", cell)
+			return record.ErrNotBool
 		}
 	case TypeDecimal:
 		v, err := parseDecimalCell(cell, c.Scale)
@@ -340,7 +330,9 @@ func parseDecimalCell(cell []byte, scale int8) (record.Value, error) {
 func (r *Reader) temporal(bld *record.Builder, i int, c Column, cell []byte) error {
 	t, err := time.ParseInLocation(layoutFor(c), string(cell), r.locs[i])
 	if err != nil {
-		return fmt.Errorf("not a %s in layout %q: %q", c.Type, layoutFor(c), cell)
+		// The layout is config; the cell is payload and is not named
+		// (record/parseerr.go).
+		return fmt.Errorf("not a %s in layout %q", c.Type, layoutFor(c))
 	}
 	switch c.Type {
 	case TypeDate:

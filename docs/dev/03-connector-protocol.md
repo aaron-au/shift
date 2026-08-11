@@ -12,8 +12,8 @@ The host (runner) does, in order:
 1. Creates a fresh **0700** temp dir; picks `connector.sock` inside it.
 2. Generates a 32-byte random hex **token**.
 3. Spawns the binary with env vars `SHIFT_CONNECTOR_SOCKET` and
-   `SHIFT_CONNECTOR_TOKEN` (everything else inherited; stderr passes
-   through for connector logs).
+   `SHIFT_CONNECTOR_TOKEN` — and an **allowlisted** environment, not the
+   runner's (see below). Stderr passes through for connector logs.
 4. Dials the socket and retries `Handshake` every 50 ms until it answers
    (handshake **is** the readiness probe), the child exits (fail fast — a
    waiter goroutine watches `cmd.Wait`), or the timeout (10 s default)
@@ -22,6 +22,25 @@ The host (runner) does, in order:
 The connector side is all inside `sdk.Serve(connector)`: bind the socket,
 serve gRPC, honor SIGTERM/SIGINT and the `Shutdown` RPC via
 `GracefulStop` (in-flight streams drain).
+
+**The child's environment is an allowlist** (`sdk/host/env.go`). A connector
+used to inherit `os.Environ()`, which handed every connector — including a
+third-party one installed this morning — `SHIFT_HUB_CRED_FILE`,
+`SHIFT_HUB_KEK_FILE`, `SHIFT_HUB_ADMIN_TOKEN`, the OIDC client secret and, on
+a single-box deployment, the database DSN. Signing establishes *who published*
+a connector, not what it may read. Three tiers cross, nothing else does:
+
+| Tier | Contents | Changed by |
+|---|---|---|
+| Hygiene | `PATH` `HOME` `TMPDIR` `TZ` `LANG` `LC_ALL` `SSL_CERT_*` `*_PROXY` | code |
+| Connector-owned `SHIFT_` | `SHIFT_FS_ROOTS` (fsconn's deployment jail) | code review |
+| Deployment | names listed in `SHIFT_CONNECTOR_ENV_ALLOW`, for ambient cloud identity (`AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AZURE_CLIENT_ID`…) | operator |
+
+A name in the third tier **may not start with `SHIFT_`** — otherwise the hole
+that exists for IRSA would be one typo away from handing back the runner's hub
+credential. To give a connector a value deliberately, use
+`host.LaunchOptions.Env`; setting a variable on the runner and hoping it
+arrives no longer works, and that is the point.
 
 **Auth:** every RPC — including Handshake — must carry the token in
 metadata key `shift-token`; the server compares constant-time and returns

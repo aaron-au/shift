@@ -49,10 +49,18 @@ func decodeOverpunch(b byte) (digit byte, negative bool, ok bool) {
 	}
 }
 
+// The zoned errors report WHERE a cell went wrong, never WHAT was there:
+// even a single byte of a cell is payload, and these errors reach the hub
+// (record/parseerr.go).
+var (
+	errNotDigit = errors.New("fixedw: not a digit")
+	errNotZoned = errors.New("fixedw: not a valid zoned sign character")
+)
+
 // encodeOverpunch maps a digit and sign to the final byte.
 func encodeOverpunch(digit byte, negative bool) (byte, error) {
 	if digit < '0' || digit > '9' {
-		return 0, fmt.Errorf("fixedw: %q is not a digit", digit)
+		return 0, errNotDigit
 	}
 	if negative {
 		return overpunchNegative[digit-'0'], nil
@@ -68,12 +76,12 @@ func zonedDigits(dst, cell []byte) (digits []byte, negative bool, err error) {
 	}
 	digit, neg, ok := decodeOverpunch(cell[len(cell)-1])
 	if !ok {
-		return nil, false, fmt.Errorf("fixedw: %q is not a valid zoned sign character", cell[len(cell)-1])
+		return nil, false, errNotZoned
 	}
 	dst = dst[:0]
-	for _, b := range cell[:len(cell)-1] {
+	for i, b := range cell[:len(cell)-1] {
 		if b < '0' || b > '9' {
-			return nil, false, fmt.Errorf("fixedw: %q is not a digit in a zoned value", b)
+			return nil, false, fmt.Errorf("%w in a zoned value at byte %d", errNotDigit, i+1)
 		}
 		dst = append(dst, b)
 	}

@@ -301,11 +301,11 @@ func TestAConnectorSpeakingTheOlderProtocolStillLaunchesAndStreams(t *testing.T)
 	if testing.Short() {
 		t.Skip("spawns a subprocess")
 	}
-	t.Setenv("SHIFT_HOST_TEST_MODE", "serve-legacy")
+	mode := reexecMode("serve-legacy")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	p, err := Launch(ctx, os.Args[0], LaunchOptions{HandshakeTimeout: 15 * time.Second})
+	p, err := Launch(ctx, os.Args[0], LaunchOptions{Env: mode, HandshakeTimeout: 15 * time.Second})
 	if err != nil {
 		t.Fatalf("launching a protocol-%d connector must still work: %v", legacyProtocol, err)
 	}

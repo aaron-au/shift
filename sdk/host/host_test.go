@@ -21,8 +21,21 @@ import (
 // TestMain lets a test re-exec its own binary as a connector subprocess so
 // the production Launch/ExtractDescriptor spawn path is covered without a
 // cross-module `go build`. Launch passes the socket+token via env; sdk.Serve
-// reads them. SHIFT_HOST_TEST_MODE is set on the parent (t.Setenv) so it
-// rides in os.Environ() into the child.
+// reads them.
+//
+// The mode is passed through LaunchOptions.Env, NOT by setting it on the
+// parent: the child inherits only an allowlisted environment (env.go), so
+// nothing rides in on os.Environ() any more. That is the production behaviour
+// these tests exist to exercise — a connector that needs a value must be given
+// it deliberately.
+// reexecMode is how a test tells its own re-exec which role to play. It is a
+// LaunchOptions.Env map rather than t.Setenv because the connector inherits an
+// allowlist, not the parent environment (env.go) — the same reason a real
+// connector cannot read the runner's credentials.
+func reexecMode(mode string) map[string]string {
+	return map[string]string{"SHIFT_HOST_TEST_MODE": mode}
+}
+
 func TestMain(m *testing.M) {
 	switch os.Getenv("SHIFT_HOST_TEST_MODE") {
 	case "serve":
@@ -301,11 +314,11 @@ func TestLaunchAndClose(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns a subprocess")
 	}
-	t.Setenv("SHIFT_HOST_TEST_MODE", "serve")
+	mode := reexecMode("serve")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	p, err := Launch(ctx, os.Args[0], LaunchOptions{HandshakeTimeout: 15 * time.Second})
+	p, err := Launch(ctx, os.Args[0], LaunchOptions{Env: mode, HandshakeTimeout: 15 * time.Second})
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -344,7 +357,7 @@ func TestLaunchCustomStderr(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns a subprocess")
 	}
-	t.Setenv("SHIFT_HOST_TEST_MODE", "serve")
+	mode := reexecMode("serve")
 	f, err := os.CreateTemp(t.TempDir(), "stderr-*")
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +366,7 @@ func TestLaunchCustomStderr(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	p, err := Launch(ctx, os.Args[0], LaunchOptions{Stderr: f, HandshakeTimeout: 15 * time.Second})
+	p, err := Launch(ctx, os.Args[0], LaunchOptions{Env: mode, Stderr: f, HandshakeTimeout: 15 * time.Second})
 	if err != nil {
 		t.Fatalf("launch: %v", err)
 	}
@@ -375,9 +388,9 @@ func TestLaunchConnectorExitsBeforeHandshake(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns a subprocess")
 	}
-	t.Setenv("SHIFT_HOST_TEST_MODE", "exit")
+	mode := reexecMode("exit")
 	start := time.Now()
-	_, err := Launch(context.Background(), os.Args[0], LaunchOptions{HandshakeTimeout: 20 * time.Second})
+	_, err := Launch(context.Background(), os.Args[0], LaunchOptions{Env: mode, HandshakeTimeout: 20 * time.Second})
 	if err == nil || !strings.Contains(err.Error(), "exited before handshake") {
 		t.Fatalf("err = %v, want exit-before-handshake", err)
 	}
@@ -403,8 +416,9 @@ func TestAFailedConnectDoesNotStrandTheConnection(t *testing.T) {
 
 	t.Run("connector exits before handshake", func(t *testing.T) {
 		defer leaktest.Check(t)()
-		t.Setenv("SHIFT_HOST_TEST_MODE", "exit")
+		mode := reexecMode("exit")
 		if _, err := Launch(context.Background(), os.Args[0], LaunchOptions{
+			Env:              mode,
 			HandshakeTimeout: 20 * time.Second,
 		}); err == nil {
 			t.Fatal("launch succeeded; want exit-before-handshake")
@@ -452,11 +466,11 @@ func TestExtractDescriptor(t *testing.T) {
 	if testing.Short() {
 		t.Skip("spawns a subprocess")
 	}
-	t.Setenv("SHIFT_HOST_TEST_MODE", "serve")
+	mode := reexecMode("serve")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	canon, d, err := ExtractDescriptor(ctx, os.Args[0])
+	canon, d, err := ExtractDescriptorWith(ctx, os.Args[0], LaunchOptions{Env: mode})
 	if err != nil {
 		t.Fatalf("extract: %v", err)
 	}

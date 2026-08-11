@@ -198,7 +198,7 @@ func (p *parser) value(bld *record.Builder, depth int) error {
 	case c == '-' || (c >= '0' && c <= '9'):
 		return p.number(bld)
 	default:
-		return fmt.Errorf("column %d: unexpected character %q", p.i+1, c)
+		return fmt.Errorf("column %d: unexpected character", p.i+1)
 	}
 }
 
@@ -361,7 +361,7 @@ func (p *parser) string() ([]byte, error) {
 				}
 				p.scratch = utf8.AppendRune(p.scratch, r)
 			default:
-				return nil, fmt.Errorf("column %d: invalid escape \\%c", p.i, esc)
+				return nil, fmt.Errorf("column %d: invalid escape", p.i)
 			}
 		case c < 0x20:
 			return nil, fmt.Errorf("column %d: raw control character in string", p.i+1)
@@ -416,7 +416,7 @@ func (p *parser) number(bld *record.Builder) error {
 	}
 	tok := p.b[start:p.i]
 	if !validNumber(tok) {
-		return fmt.Errorf("column %d: invalid number %q", start+1, tok)
+		return fmt.Errorf("column %d: invalid number", start+1)
 	}
 	if !isFloat {
 		if n, ok := parseInt(tok); ok {
@@ -427,7 +427,7 @@ func (p *parser) number(bld *record.Builder) error {
 	}
 	f, err := strconv.ParseFloat(string(tok), 64)
 	if err != nil {
-		return fmt.Errorf("column %d: invalid number %q", start+1, tok)
+		return fmt.Errorf("column %d: invalid number", start+1)
 	}
 	bld.Float(f)
 	return nil

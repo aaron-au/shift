@@ -235,6 +235,12 @@ None would ever arrive as a bug report. Techniques that find them:
 - **Batch lifetime:** `engine/batchtest` destroys each batch the instant its
   lifetime ends. Note the lesson inside the tool: poisoning must **release the
   chunks as well as scribble them**, because reuse alone hides the bug.
+- **Payload in errors:** `engine/payloadtest.AssertFree(t, err, marker)` fails
+  if an error quotes the data it rejected. Two properties are worth copying:
+  it fails on a **nil error** (a case whose input was quietly accepted asserted
+  nothing), and it fails on any 8-byte **run** of the marker, because clipping
+  a leaky message to its first bytes is the obvious fix and leaves a customer's
+  card number in the database anyway. See §12.
 - **Reservations:** a task that terminates must return its admission slot
   *however* it ended. Assert both endings — cut off by the ceiling and finishing
   normally. A task that ends but keeps its slot is a leak with extra steps.
@@ -331,9 +337,17 @@ ones already answered carry their register row so they are not re-litigated.
 - [ ] **Secrets in error strings** — a resolved secret appearing in an error,
       a log line, or an error-handler record. Redaction exists; is it asserted on
       every path that can carry a value?
-- [ ] **Payload never at the hub** — TC-013 ✅ for capture; re-ask it whenever a
-      new report field is added. Field names and rule ids are metadata; values
-      are not.
+- [x] **Payload never at the hub** — TC-013 ✅ for a run that SUCCEEDS, TC-036 ✅
+      for one that FAILS. The second was the leak: an error message is the one
+      string a runner must send the hub, and the engine quoted the value it
+      rejected. Re-ask it whenever a new report field is added, and note the
+      rule the engine now follows (`engine/record/parseerr.go`): field, row,
+      column and wanted KIND are metadata; the value is not.
+- [ ] **Connector error text is third-party** — ours is swept by TC-036, but a
+      connector nobody here wrote returns an arbitrary string that the runner
+      forwards verbatim. The residual: is there a shape (length cap plus a
+      sampler-side `detail` channel) that keeps a partner's diagnosis without
+      putting it in the control plane?
 - [ ] **Authorisation, once RBAC lands (issue #16)** — every route, every role,
       including the negative cases. The route sweep is the mechanism.
 - [x] Path/name handling from remote listings — TC-023 ✅

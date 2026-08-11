@@ -175,6 +175,8 @@ Rows raised while closing an earlier one. Numbered from where §2a left off.
 |---|---|---|---|---|
 | TC-017 | The remaining untrusted-input surfaces are fuzzed (ADR-0022 §5) | 6 new targets in `make fuzz`: `gateway/internal/ingress` (whole request line, identity forwarding, status-path split, X-Forwarded-For) and `runner/internal/starlarkop` (Compile, Run) | **Closed 2026-08-10.** ~21M executions, **no production bug** — and three defects in the *tests*, which is the finding. See the closure note | ✅ |
 | TC-018 | Schema compilation is bounded (ADR-0042) | `engine/schema/expansion_test.go` — a 40-level `$defs` diamond, plus guards for ordinary reuse and for indirect recursion | **Closed 2026-08-10.** Measured: **3,694 bytes of schema text had not finished compiling after 20 seconds** (2^40 nodes). `$ref` targets are now memoised — compiled once, node shared — which is sound because a compiled node is immutable and compilation is context-free. Now 0.00s and 0 MiB. The recursion guard is unaffected: the memo is written only AFTER a successful compile, so a target still on the stack can never be served from it (pinned by its own test) | ✅ |
+| TC-037 | **A connector's authority is bounded by what it is given, not by who signed it** (ADR-0001, ADR-0011) | `sdk/host/env_test.go` — the runner's real credential variable names are put in the parent environment and asserted absent from the child by NAME and by VALUE; plus the allowlist's own hole (`SHIFT_CONNECTOR_ENV_ALLOW`) is asserted unable to re-open a `SHIFT_` name | **Closed 2026-08-11; the claim was FALSE.** `Launch` spawned with `os.Environ()`, so every connector — including a third-party one an operator installed this morning — could read `SHIFT_HUB_CRED_FILE`, `SHIFT_HUB_KEK_FILE`, `SHIFT_HUB_ADMIN_TOKEN`, `SHIFT_HUB_OIDC_CLIENT_SECRET` and, in the single-box "just runs" bundle, `SHIFT_HUB_DB`. Now three tiers cross and nothing else. Non-vacuity: the change broke seven `sdk/host` tests that were re-exec'ing themselves through an inherited variable — they now pass it through `LaunchOptions.Env`, which is the production shape | ✅ |
+| TC-036 | **The hub holds no payload after a run FAILS** (ADR-0016) | `hub/e2e/TestAFailedRunLeaksNoPayloadIntoTheHub` — two real failing runs (a malformed record, a 422 from the origin) against a real hub, then the TC-013 sweep over every row of every table, the API and both logs; plus `engine/payloadtest` (harness + engine-wide sweep) and `connectors/internal/httpconn/payloadleak_test.go` | **Closed 2026-08-11; the claim was FALSE.** TC-013 proved hub-blindness for a run that SUCCEEDS. The failure path is the one an error message is *required* to cross, and the engine quoted the value it rejected at 20 sites (`coerce`, `csvf`, `fixedw`, `ndjson`, `edi`, `record.Parse*`), as did three connector error paths (http source/sink status bodies, soap fault reason). The leak is durable: `tasks.error` / `direct_executions.error` outlive the run. See the closure note | ✅ |
 
 **TC-012 closure note.** The 401 is the response a client meets more often than
 any other, and it was the one shape no client could parse the same way as the
@@ -283,6 +285,73 @@ technically legal AWS key is refused, and a key that merely CONTAINS dots
 both conditions — silently cleaning the key would read a DIFFERENT object and
 report success, which is the same mistake inverted. **s3 0.5.0 → 0.6.0,
 `behaviour-change`.**
+
+**TC-036 closure note (2026-08-11) — the hub was holding payload, durably.**
+
+TC-013 asked whether the hub sees payload when a run **succeeds**, and the
+answer was no. Nobody asked the failure question, and a failure is where the
+data plane is *required* to send the control plane a string.
+
+The composition is what hid it. Every step is defensible alone: a reader quotes
+the cell it could not parse, the pipeline wraps that as an `*OpError`, the
+runner puts the error in its execution report, the hub writes the report to
+`tasks.error` / `direct_executions.error`. Nothing in that chain is a bug. The
+result is a customer's card number sitting in the control-plane database after
+the run, the flow and the file are gone — and the redactor at
+`runner/internal/service` could not help, because it masks **secret values**,
+which is a different set.
+
+Measured, against the reverted fixes, through a real runner and a real hub:
+
+```
+public.direct_executions ← "4111111111111111-CARD-DO-NOT-LEAK"   (engine, ndjson reader)
+public.direct_executions ← "patient-zero@example-hospital-DO-NOT-LEAK.test"  (connector, 422 body)
+```
+
+**The rule now applied everywhere** (`engine/record/parseerr.go`): name the
+field, the row, the column and the wanted KIND; never the value. It is not new
+— ADR-0052 §8 already strips the starlark backtrace for exactly this reason —
+it was simply applied to one step type instead of to the data path. Twenty
+engine sites and three connector paths were converted; the parse vocabulary is
+now seven sentinels (`record.ErrNotInt`, `…Decimal`, `…Timestamp`, …), which
+also makes the reason matchable with `errors.Is` — what ADR-0053's `@verify`
+needs so it can report a rule id rather than parse English.
+
+**Three carve-outs, decided rather than overlooked:**
+
+- **Field, column and element NAMES stay.** They are schema, they are already
+  in the hub-stored flow document, and without them an error locates nothing.
+- **`engine/schema` violations keep their values.** Those render into the
+  gateway's 400 back to the CALLER — the party that just sent the data. Data
+  returning to its owner is not a leak, and ADR-0042 §4 designs for it
+  explicitly. The boundary to watch is ADR-0053's `@verify`, whose report goes
+  to the hub: its resolved design already says counts keyed by (path, rule).
+- **The SOAP faultstring is dropped, and it costs something.** A faultcode is a
+  QName from a fixed taxonomy; a faultstring is free text the remote system
+  wrote, and the reason a service rejects a record is routinely the record.
+  Static reasons ("Authentication failed") are lost along with the echoing
+  ones, because the two cannot be told apart at the moment it has to be
+  decided. Same for the HTTP status bodies. **The status code is kept in every
+  case** — it is metadata, and it is what tells an author whether to fix the
+  flow or call the partner.
+
+**What replaces the lost detail:** test-mode capture (ADR-0014) — runner-only,
+bounded, redacted, ephemeral, and already the right shape for looking at
+payload. It samples *records*, not connector error bodies, so a rejected-body
+excerpt is genuinely invisible today. Recorded as follow-up: a `detail` channel
+on the connector protocol that lands in the sampler rather than in the report.
+
+**Non-vacuity** (this is the third-session lesson applied to itself): reverting
+the ndjson fix and the httpconn fix fails `hub/e2e` with the exact rows above,
+and `engine/payloadtest` names the leaked substring. The harness has its own
+suite proving it bites — including on a **truncated** marker, because clipping
+a leaky error to 24 bytes is the obvious fix and is not one (the engine carried
+a `clip()` helper doing exactly that; it is gone). `AssertFree` also **fails on
+a nil error**, so a case whose input is quietly accepted cannot pass while
+asserting nothing.
+
+**Versions bumped, `behaviour-change` (ADR-0047 §6):** http and soap now report
+less in an error than they used to.
 
 ### 2f. DAG executor defects (opened 2026-08-09 by TC-005)
 

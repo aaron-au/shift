@@ -193,7 +193,9 @@ func (r *Reader) sniff() error {
 	case "UNA", "UNB":
 		return r.sniffEDIFACT(string(head) == "UNA")
 	default:
-		return fmt.Errorf("edi: not an interchange: expected it to open with ISA (X12) or UNA/UNB (EDIFACT), got %q", head)
+		// The first three bytes are payload and are not quoted back
+		// (record/parseerr.go): what the author needs is the rule, not the file.
+		return errors.New("edi: not an interchange: it does not open with ISA (X12) or UNA/UNB (EDIFACT)")
 	}
 }
 

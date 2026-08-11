@@ -186,6 +186,26 @@ A branch error becomes an `OpError` tagged with the branch's step id, cancels
 the shared context, and tears down its siblings; `Close` joins every branch
 goroutine before the node reports done, so no goroutine outlives the task.
 
+### What an engine error may say
+
+**An error names the field, the row, the column and the wanted KIND. It never
+quotes the value.** The vocabulary is seven sentinels in
+`engine/record/parseerr.go` (`ErrNotInt`, `ErrNotDecimal`, `ErrNotTimestamp`,
+…), matchable with `errors.Is`.
+
+This is a hub-blindness rule, not a style rule. An engine error is wrapped by
+the pipeline, reported by the runner and written by the hub to `tasks.error`,
+where it outlives the run — so a quoted cell is payload at rest in the control
+plane, which ADR-0016 forbids. Every step in that chain is individually
+correct, which is why the leak survived until TC-036 looked at the composition.
+The value an author needs is in test-mode capture (ADR-0014): runner-only,
+bounded, redacted, ephemeral.
+
+Two consequences worth knowing before writing a new reader: sentinels also make
+the failure reason machine-readable (ADR-0053's `@verify` reports a rule, not a
+sentence), and they allocate nothing, so rejecting a column of a million bad
+cells costs nothing. `engine/payloadtest` is the gate.
+
 ### Fan-in: `engine/stream/merge.go`, `join.go`
 
 - **`concat`** — a fair multiplex: forward batches from whichever input has

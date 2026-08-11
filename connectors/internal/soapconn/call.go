@@ -77,7 +77,10 @@ func (s *callSource) Next(ctx context.Context) (*record.Batch, error) {
 		// Unparseable body: surface the HTTP status if it was an error, else
 		// the parse failure.
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("soap: call %s: status %d: %.200s", s.cfg.Endpoint, resp.StatusCode, body)
+			// Status only. The body is payload — it commonly echoes the request
+			// — and this error is stored durably by the hub (ADR-0016; see
+			// engine/record/parseerr.go).
+			return nil, fmt.Errorf("soap: call %s: status %d (response is not XML)", s.cfg.Endpoint, resp.StatusCode)
 		}
 		return nil, fmt.Errorf("soap: parsing response from %s: %w", s.cfg.Endpoint, perr)
 	}

@@ -34,13 +34,19 @@ import (
 func Connector() sdk.Connector {
 	return sdk.Connector{
 		Name:    "soap",
-		Version: "0.2.0",
+		Version: "0.3.0",
 		// Bounds the ELEMENT COUNT of a response (TC-022). Width was the one
 		// structural dimension neither max_response_bytes nor the depth cap
 		// could see: measured, 1,600,101 wire bytes of `<a/>` allocated 421 MiB
 		// and the call SUCCEEDED. This refuses input that was previously
 		// accepted, so it is a behaviour change even though the config surface
 		// only gains an optional max_response_elements (ADR-0047 6).
+		//
+		// 0.3.0 adds a second behaviour change: a fault reports its CODE and
+		// withholds its faultstring, and a non-XML error response reports its
+		// status without the body. Both are text the remote system wrote about
+		// our records, and this error is stored durably by the hub, which never
+		// holds payload (ADR-0016, TC-036).
 		Compat: "behaviour-change",
 		Meta: &sdk.ConnectorMeta{
 			Description: "Call a SOAP/XML web service: POST an envelope (with ${param} placeholders) and parse the XML response into records. Faults surface as errors. SSRF-guarded.",
