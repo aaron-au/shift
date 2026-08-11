@@ -246,7 +246,15 @@ func TestConsumeMapsMessagesAndAcks(t *testing.T) {
 		t.Fatalf("body2 elements = %v", body2)
 	}
 
-	// All three acked, in order.
+	// Nothing is acked while the run is still in flight: an ack is a
+	// deletion, and the records have not been delivered anywhere yet.
+	if len(fc.acked) != 0 {
+		t.Fatalf("acked %v mid-run; on-complete holds acks until the run ends", fc.acked)
+	}
+	// Closing after a clean drain releases them, in order.
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
 	if len(fc.acked) != 3 || fc.acked[0] != 1 || fc.acked[2] != 3 {
 		t.Fatalf("acked = %v, want [1 2 3]", fc.acked)
 	}
@@ -266,6 +274,9 @@ func TestConsumeMaxMessages(t *testing.T) {
 		t.Fatalf("consumed %d records, want 2 (capped)", len(recs))
 	}
 	// Only the two consumed messages are acked; the rest stay on the broker.
+	if err := s.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
 	if len(fc.acked) != 2 {
 		t.Fatalf("acked %d, want 2", len(fc.acked))
 	}

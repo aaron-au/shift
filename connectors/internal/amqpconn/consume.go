@@ -14,13 +14,37 @@ import (
 // consumeSource drains messages from a queue, emitting one record per message:
 // {body, routing_key, exchange, headers, delivery_tag}. body is the message
 // payload parsed into a typed value when it is valid JSON, otherwise the raw
-// bytes as a string. Each message is acked once its record is built into the
-// batch.
+// bytes as a string.
 //
 // Termination is guaranteed: GetNext uses basic.get semantics (never blocks),
 // so a drained queue reports empty and the source returns io.EOF; max_messages
 // caps the total. The source therefore never waits for future deliveries — it
 // is a bounded pull, matching the engine's pull-pipeline contract.
+//
+// # When a message is acknowledged
+//
+// An ack is a deletion. Acking a message as its record enters the batch — what
+// this source used to do — means a sink failure, a task timeout or a killed
+// runner destroys messages that were never delivered anywhere: at-MOST-once, on
+// a platform whose contract is at-least-once with idempotency keys (ADR-0002).
+// The failure is silent, because the flow reports the error it already had.
+//
+// So acks are HELD and flushed in Close, and only when the stream ended
+// cleanly. "Cleanly" is the strongest signal available to a connector: the
+// engine's checkpoint channel runs one way (ADR-0037 — the connector reports a
+// position, the runner decides when to persist it), so nothing tells a source
+// that the terminal sink committed. What a source does see is its own Pull
+// stream: when the runner's pipeline fails, the runner tears the stream down
+// and the gRPC context is cancelled, which is what `ended` and `ctx` below
+// check. Messages then stay unacknowledged, the broker redelivers them on the
+// next connection, and the duplicate is handled the way every other
+// at-least-once duplicate on this platform is.
+//
+// The residual window is the frames still in flight when a runner dies
+// between the connector's last Send and the sink's commit. Closing it needs an
+// ack-back on the connector protocol, which is a protocol change (ADR-0007)
+// and is recorded rather than pretended away — `ack_mode: "on-read"` restores
+// the old behaviour for a caller who prefers throughput to that guarantee.
 type consumeSource struct {
 	cfg     Config
 	dial    consumeDialer // nil in production → bound to the real dialer in Open
@@ -29,7 +53,32 @@ type consumeSource struct {
 	scratch *record.Batch // reused to parse each JSON body before copying in
 	emitted int
 	done    bool
+
+	// ctx is the Pull stream's context, kept so Close can tell a torn-down
+	// stream (do not ack) from an ordinary end of run (ack).
+	ctx context.Context //nolint:containedctx // Close carries no ctx of its own; this is the signal it needs
+	// pending holds one ack per delivered-but-unacknowledged message, in
+	// delivery order.
+	pending []func() error
+	// ended records that the source reached its own end — a drained queue or
+	// a configured cap — rather than stopping because something went wrong.
+	ended bool
 }
+
+// Ack modes.
+const (
+	// ackOnComplete holds acks until the run ends cleanly (default).
+	ackOnComplete = "on-complete"
+	// ackOnRead acks each message as it is read: faster, and loses messages
+	// that were read but never delivered downstream.
+	ackOnRead = "on-read"
+)
+
+// defaultMaxUnacked bounds held acks under on-complete. Chosen to be far above
+// any ordinary batch and far below the point where a broker starts caring: a
+// queue with more than this waiting is drained over several runs, which is
+// what a bounded pull source is supposed to do anyway.
+const defaultMaxUnacked = 10_000
 
 func (s *consumeSource) Open(ctx context.Context, config []byte) error {
 	if err := json.Unmarshal(config, &s.cfg); err != nil {
@@ -43,6 +92,19 @@ func (s *consumeSource) Open(ctx context.Context, config []byte) error {
 	}
 	if s.cfg.Prefetch <= 0 {
 		s.cfg.Prefetch = defaultPrefetch
+	}
+	switch s.cfg.AckMode {
+	case "":
+		s.cfg.AckMode = ackOnComplete
+	case ackOnComplete, ackOnRead:
+	default:
+		// Refused rather than defaulted: a typo'd ack mode silently falling
+		// back to either policy is a data-loss decision made by a misspelling.
+		return fmt.Errorf("amqp: ack_mode %q is not one of %q, %q",
+			s.cfg.AckMode, ackOnComplete, ackOnRead)
+	}
+	if s.cfg.MaxUnacked <= 0 {
+		s.cfg.MaxUnacked = defaultMaxUnacked
 	}
 	if s.dial == nil {
 		s.dial = dialConsume
@@ -58,15 +120,16 @@ func (s *consumeSource) Open(ctx context.Context, config []byte) error {
 }
 
 func (s *consumeSource) Next(ctx context.Context) (*record.Batch, error) {
+	s.ctx = ctx
 	if s.done {
 		return nil, io.EOF
 	}
-	if s.atLimit() {
-		s.done = true
+	if s.atLimit() || s.atUnackedLimit() {
+		s.done, s.ended = true, true
 		return nil, io.EOF
 	}
 	s.batch.Reset()
-	for s.batch.Len() < s.cfg.Prefetch && !s.atLimit() {
+	for s.batch.Len() < s.cfg.Prefetch && !s.atLimit() && !s.atUnackedLimit() {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -75,28 +138,78 @@ func (s *consumeSource) Next(ctx context.Context) (*record.Batch, error) {
 			return nil, fmt.Errorf("amqp: get from queue %q: %w", s.cfg.Queue, err)
 		}
 		if !ok { // queue drained — no more messages available now
-			s.done = true
+			s.done, s.ended = true, true
 			break
 		}
 		s.appendRecord(d)
-		if d.Ack != nil {
-			if err := d.Ack(); err != nil {
-				return nil, fmt.Errorf("amqp: ack delivery %d: %w", d.DeliveryTag, err)
-			}
+		if err := s.take(d); err != nil {
+			return nil, err
 		}
 		s.emitted++
 	}
 	if s.batch.Len() == 0 {
+		s.ended = true
 		return nil, io.EOF
 	}
 	return s.batch, nil
 }
 
-func (s *consumeSource) Close() error {
-	if s.ch != nil {
-		return s.ch.Close()
+// take records a delivery's acknowledgement — immediately under on-read, held
+// until Close under on-complete.
+func (s *consumeSource) take(d delivery) error {
+	if d.Ack == nil {
+		return nil
 	}
+	if s.cfg.AckMode == ackOnRead {
+		if err := d.Ack(); err != nil {
+			return fmt.Errorf("amqp: ack delivery %d: %w", d.DeliveryTag, err)
+		}
+		return nil
+	}
+	s.pending = append(s.pending, d.Ack)
 	return nil
+}
+
+// atUnackedLimit reports whether the held-ack bound has been reached. Only
+// on-complete holds acks, so on-read never stops for this.
+func (s *consumeSource) atUnackedLimit() bool {
+	return s.cfg.AckMode == ackOnComplete && len(s.pending) >= s.cfg.MaxUnacked
+}
+
+// Close acknowledges the run's messages, but only if the run ended cleanly:
+// the source reached the end of its own work AND the Pull stream was not torn
+// down under it. Anything else leaves the messages unacknowledged, so the
+// broker redelivers them (see the type comment).
+func (s *consumeSource) Close() error {
+	var ackErr error
+	if s.shouldAck() {
+		for _, ack := range s.pending {
+			if err := ack(); err != nil && ackErr == nil {
+				// Report the first failure and keep going: the rest of the
+				// batch is independent, and an ack that cannot be delivered
+				// costs a redelivery, not a message.
+				ackErr = fmt.Errorf("amqp: ack on close: %w", err)
+			}
+		}
+	}
+	s.pending = nil
+	if s.ch != nil {
+		if err := s.ch.Close(); err != nil && ackErr == nil {
+			return err
+		}
+	}
+	return ackErr
+}
+
+// shouldAck reports whether the held acks may be delivered.
+func (s *consumeSource) shouldAck() bool {
+	if len(s.pending) == 0 || !s.ended {
+		return false
+	}
+	// A cancelled stream context is how a source learns the runner tore the
+	// run down — the pipeline failed, the task timed out, or the runner is
+	// draining. None of those mean the records were delivered.
+	return s.ctx == nil || s.ctx.Err() == nil
 }
 
 // atLimit reports whether the configured max_messages cap has been reached (0

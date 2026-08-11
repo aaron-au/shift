@@ -175,6 +175,9 @@ Rows raised while closing an earlier one. Numbered from where §2a left off.
 |---|---|---|---|---|
 | TC-017 | The remaining untrusted-input surfaces are fuzzed (ADR-0022 §5) | 6 new targets in `make fuzz`: `gateway/internal/ingress` (whole request line, identity forwarding, status-path split, X-Forwarded-For) and `runner/internal/starlarkop` (Compile, Run) | **Closed 2026-08-10.** ~21M executions, **no production bug** — and three defects in the *tests*, which is the finding. See the closure note | ✅ |
 | TC-018 | Schema compilation is bounded (ADR-0042) | `engine/schema/expansion_test.go` — a 40-level `$defs` diamond, plus guards for ordinary reuse and for indirect recursion | **Closed 2026-08-10.** Measured: **3,694 bytes of schema text had not finished compiling after 20 seconds** (2^40 nodes). `$ref` targets are now memoised — compiled once, node shared — which is sound because a compiled node is immutable and compilation is context-free. Now 0.00s and 0 MiB. The recursion guard is unaffected: the memo is written only AFTER a successful compile, so a target still on the stack can never be served from it (pinned by its own test) | ✅ |
+| TC-038 | **A side-effecting connector honours at-least-once** (ADR-0002, ADR-0009) | `amqpconn/ack_test.go` (a torn-down, an incomplete and a broken run each leave every message unacknowledged; a clean one acknowledges all of them) and `smtpconn/idempotency_test.go` (two attempts of the same task deliver identical Message-IDs, and two different messages still differ) | **Closed 2026-08-11; the claim was FALSE in two connectors.** `amqp consume` acknowledged each message as its record entered the batch, so a sink failure, a task timeout or a killed runner DELETED messages that were never delivered anywhere — at-most-once, silently, on a platform whose contract is at-least-once. `smtp send` generated a random Message-ID per send, so a re-dispatched attempt was indistinguishable from new mail to every system and person downstream. Both fixed; see the closure note | ✅ |
+| TC-039 | **A credential is not sent over a transport that discloses it** (ADR-0006 "encrypted by default") | `dbconn/sslmode_test.go` (the assembled DSN carries `sslmode=require`, an explicit mode is honoured, a caller's own DSN is untouched); `soapconn/authtransport_test.go` (basic auth to `http://` is refused at Open, allowed with `allow_insecure_auth`, and unauthenticated plaintext is untouched) | **Closed 2026-08-11.** The db connector defaulted to libpq's `prefer`, which asks for TLS and CONTINUES IN CLEARTEXT when the server declines — no error, no warning, the password on the wire. The soap connector sent Basic credentials to any endpoint including `http://`, where the password is readable by every hop and is the same on every call. Neither had a signal an operator could have noticed | ✅ |
+| TC-040 | **Config cannot redirect a connector to a host of the author's choosing** (ADR-0027, issue #5) | `azureblobconn/account_test.go` — nine hostile account names (path escape, userinfo, subdomain, port, scheme, trailing space, and Azure's own length/case rules) refused; ordinary names and the other auth modes untouched | **Closed 2026-08-11.** `serviceURL` built `https://<account>.blob.core.windows.net/` by substitution with the account unvalidated, so an account of `acct@attacker.example` or `evil.example.com/x` chose the host. The network guard cannot see it: it inspects the address that comes out of the URL, where a redirected request looks exactly like an intended one. Checking against Azure's own naming rule refuses nothing Azure would issue | ✅ |
 | TC-037 | **A connector's authority is bounded by what it is given, not by who signed it** (ADR-0001, ADR-0011) | `sdk/host/env_test.go` — the runner's real credential variable names are put in the parent environment and asserted absent from the child by NAME and by VALUE; plus the allowlist's own hole (`SHIFT_CONNECTOR_ENV_ALLOW`) is asserted unable to re-open a `SHIFT_` name | **Closed 2026-08-11; the claim was FALSE.** `Launch` spawned with `os.Environ()`, so every connector — including a third-party one an operator installed this morning — could read `SHIFT_HUB_CRED_FILE`, `SHIFT_HUB_KEK_FILE`, `SHIFT_HUB_ADMIN_TOKEN`, `SHIFT_HUB_OIDC_CLIENT_SECRET` and, in the single-box "just runs" bundle, `SHIFT_HUB_DB`. Now three tiers cross and nothing else. Non-vacuity: the change broke seven `sdk/host` tests that were re-exec'ing themselves through an inherited variable — they now pass it through `LaunchOptions.Env`, which is the production shape | ✅ |
 | TC-036 | **The hub holds no payload after a run FAILS** (ADR-0016) | `hub/e2e/TestAFailedRunLeaksNoPayloadIntoTheHub` — two real failing runs (a malformed record, a 422 from the origin) against a real hub, then the TC-013 sweep over every row of every table, the API and both logs; plus `engine/payloadtest` (harness + engine-wide sweep) and `connectors/internal/httpconn/payloadleak_test.go` | **Closed 2026-08-11; the claim was FALSE.** TC-013 proved hub-blindness for a run that SUCCEEDS. The failure path is the one an error message is *required* to cross, and the engine quoted the value it rejected at 20 sites (`coerce`, `csvf`, `fixedw`, `ndjson`, `edi`, `record.Parse*`), as did three connector error paths (http source/sink status bodies, soap fault reason). The leak is durable: `tasks.error` / `direct_executions.error` outlive the run. See the closure note | ✅ |
 
@@ -285,6 +288,50 @@ technically legal AWS key is refused, and a key that merely CONTAINS dots
 both conditions — silently cleaning the key would read a DIFFERENT object and
 report success, which is the same mistake inverted. **s3 0.5.0 → 0.6.0,
 `behaviour-change`.**
+
+**TC-038 closure note (2026-08-11) — two connectors quietly opted out of the
+delivery contract.**
+
+ADR-0002 makes at-least-once a platform-wide fact and pushes the cost onto
+sinks: honour the injected idempotency key. Both defects are the same shape —
+a connector deciding the question locally, and getting it wrong in the
+direction that produces no error.
+
+**amqp** acknowledged each message as its record entered the batch. An ack is a
+deletion, so a sink failure, a task timeout or a `kill -9` destroyed messages
+that had been delivered nowhere. Acks are now held and flushed in `Close`, and
+only when the run ended cleanly — the source reached its own end AND the Pull
+stream was not torn down under it. The engine's checkpoint channel is one-way
+(ADR-0037: the connector reports a position, the runner decides when to persist
+it), so a torn-down stream context is the strongest signal a source has. Held
+acks are bounded (`max_unacked`, default 10,000): the run ends early and the
+rest of the queue is the next run's work, so a large queue cannot pin unbounded
+unacknowledged state in the broker.
+
+**The residual is recorded rather than pretended away:** frames still in flight
+when a runner dies between the connector's last Send and the sink's commit are
+acknowledged. Closing that needs an ack-back on the connector protocol
+(ADR-0007). `ack_mode: "on-read"` keeps the old behaviour for a caller who
+prefers throughput to the guarantee, and a misspelled mode is REFUSED rather
+than defaulted — whichever policy a typo fell back to, the choice would have
+been made by a misspelling.
+
+**smtp** ignored the injected key entirely and generated a random Message-ID per
+send. Message-ID is the field RFC 5322 defines for "this is the same message"
+and the one receiving systems deduplicate on, so a re-dispatched attempt was
+new mail to every system and every person downstream. It is now derived from
+the key and the message's ordinal within the task. The key is HASHED into it:
+a Message-ID is quoted into bounce reports, threading headers and list
+archives, and `sched:<flow>:<tick>` is control-plane metadata that does not
+need to travel to every recipient.
+
+Non-vacuity for both: reverting the smtp derivation fails the two-attempt test
+with the two differing ids printed; the amqp cases each drive a distinct
+failure shape rather than one.
+
+**Versions bumped, `behaviour-change` (ADR-0047 §6):** amqp 0.1.0 → 0.2.0,
+smtp 0.1.0 → 0.2.0, db 0.3.0 → 0.4.0, soap 0.3.0 → 0.4.0, azureblob
+0.5.0 → 0.6.0.
 
 **TC-036 closure note (2026-08-11) — the hub was holding payload, durably.**
 

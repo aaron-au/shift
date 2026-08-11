@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"syscall"
@@ -34,7 +35,7 @@ import (
 func Connector() sdk.Connector {
 	return sdk.Connector{
 		Name:    "soap",
-		Version: "0.3.0",
+		Version: "0.4.0",
 		// Bounds the ELEMENT COUNT of a response (TC-022). Width was the one
 		// structural dimension neither max_response_bytes nor the depth cap
 		// could see: measured, 1,600,101 wire bytes of `<a/>` allocated 421 MiB
@@ -42,7 +43,12 @@ func Connector() sdk.Connector {
 		// accepted, so it is a behaviour change even though the config surface
 		// only gains an optional max_response_elements (ADR-0047 6).
 		//
-		// 0.3.0 adds a second behaviour change: a fault reports its CODE and
+		// 0.4.0 refuses basic auth to a plaintext http:// endpoint unless
+		// allow_insecure_auth is set: a flow that used to open now fails at
+		// Open, which is the only place a credential guard can work — a check
+		// after the call has gone out is a report, not a guard.
+		//
+		// 0.3.0 added a second behaviour change: a fault reports its CODE and
 		// withholds its faultstring, and a non-XML error response reports its
 		// status without the body. Both are text the remote system wrote about
 		// our records, and this error is stored durably by the hub, which never
@@ -88,6 +94,7 @@ const callConfigSchema = `{
       }
     },
     "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (SSRF guard off)", "default": false},
+    "allow_insecure_auth": {"type": "boolean", "title": "Allow basic auth over plaintext http", "description": "Off by default: over http:// the password is readable by every hop and is the same on every call. Set only for an internal service where that is an accepted risk.", "default": false},
     "timeout_seconds": {"type": "integer", "title": "Timeout (seconds)", "description": "Bounds the whole call including reading the response body", "default": 60},
     "max_response_bytes": {"type": "integer", "title": "Max response size (bytes)", "description": "A response larger than this is rejected (never truncated)", "default": 16777216},
     "max_response_elements": {"type": "integer", "title": "Max response elements", "description": "Reject a response containing more XML elements than this; memory cost is per element, which the byte limit cannot see", "default": 100000}
@@ -111,6 +118,14 @@ type config struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	} `json:"auth"`
+	// AllowInsecureAuth permits Basic credentials over a plaintext http://
+	// endpoint. Off by default and refused at Open rather than at the request,
+	// because Basic auth is the password itself in a header: over http:// it
+	// is readable by every hop, and it is the same password on every
+	// subsequent call, so one observation is permanent access. A SOAP service
+	// on http:// is common on an internal network, which is why the escape
+	// hatch exists — it just has to be written down (see validate).
+	AllowInsecureAuth bool `json:"allow_insecure_auth"`
 	// AllowLocal permits internal-network targets — loopback, link-local,
 	// unspecified, RFC1918/ULA private, and CGNAT (off by default: SSRF guard,
 	// mirrors the http connector, issue #5). Self-hosted runners set it to
@@ -156,7 +171,31 @@ func (c *config) validate() error {
 	default:
 		return fmt.Errorf("soap: unsupported soap_version %q (want 1.1 or 1.2)", c.SOAPVersion)
 	}
+	if err := c.checkAuthTransport(); err != nil {
+		return err
+	}
 	return nil
+}
+
+// checkAuthTransport refuses to send Basic credentials over plaintext http://
+// unless the flow says so. It fails at Open, before the first request: a
+// credential sent once is disclosed, so a check that runs after the call has
+// gone out is a report, not a guard.
+func (c *config) checkAuthTransport() error {
+	if c.Auth.Username == "" && c.Auth.Password == "" {
+		return nil
+	}
+	u, err := url.Parse(c.Endpoint)
+	if err != nil {
+		return errors.New("soap: endpoint is not a valid URL")
+	}
+	if strings.EqualFold(u.Scheme, "https") || c.AllowInsecureAuth {
+		return nil
+	}
+	return fmt.Errorf("soap: refusing to send basic auth to a %q endpoint: the "+
+		"password travels in a header that every hop can read, and it is the same "+
+		"password on every call. Use https, or set allow_insecure_auth for an "+
+		"internal service where that is an accepted risk", u.Scheme)
 }
 
 // contentType returns the request Content-Type for the configured SOAP version.

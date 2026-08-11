@@ -37,9 +37,17 @@ import (
 func Connector() sdk.Connector {
 	return sdk.Connector{
 		Name:    "db",
-		Version: "0.3.0",
-		// behaviour-change, not compatible: the config surface is untouched, so
-		// the compat gate cannot see this — but the OUTPUT moved. A NUMERIC
+		Version: "0.4.0",
+		// behaviour-change, not compatible, twice over.
+		//
+		// 0.4.0: sslmode now defaults to `require` rather than libpq's
+		// `prefer`. `prefer` continues in CLEARTEXT when the server declines
+		// TLS — no error, no warning, the password on the wire — so the old
+		// default was a silent downgrade. A database that genuinely has no
+		// TLS now needs `sslmode: disable` written down in the flow.
+		//
+		// 0.3.0: the config surface was untouched, so the compat gate could
+		// not see it — but the OUTPUT moved. A NUMERIC
 		// column used to arrive as a string and now arrives as an exact
 		// decimal, which in NDJSON turns "10.10" into 10.10 (a quoted string
 		// becomes a bare number), and a timestamp column is now a native
@@ -88,7 +96,7 @@ const connProps = `
     "database": {"type": "string", "title": "Database"},
     "user": {"type": "string", "title": "Username"},
     "password": {"type": "string", "title": "Password", "x-shift-secret": true},
-    "sslmode": {"type": "string", "title": "SSL mode", "enum": ["", "disable", "allow", "prefer", "require", "verify-ca", "verify-full"], "default": "prefer"},
+    "sslmode": {"type": "string", "title": "SSL mode", "description": "Default require: prefer silently continues in CLEARTEXT when the server declines TLS, sending the password in the clear with no error to show it happened. Use verify-full where the certificate can be verified; disable is cleartext, deliberately.", "enum": ["", "disable", "allow", "prefer", "require", "verify-ca", "verify-full"], "default": "require"},
     "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off)", "default": false},
     "timeout_seconds": {"type": "integer", "title": "Connect timeout (seconds)", "default": 30}`
 
@@ -157,6 +165,25 @@ func (c *config) validateConn() error {
 	}
 	if c.Port == 0 {
 		c.Port = 5432
+	}
+	if c.SSLMode == "" {
+		// `require`, not libpq's `prefer`.
+		//
+		// `prefer` asks for TLS and CONTINUES IN CLEARTEXT if the server says
+		// no — with no error, no warning and nothing in the flow to show it
+		// happened. The password we just assembled into the DSN goes across
+		// the wire in the clear, and an attacker positioned to strip the TLS
+		// offer gets that for free. A default whose failure mode is invisible
+		// is not a default, it is a trap.
+		//
+		// `require` encrypts and does not verify the certificate, which is
+		// the strongest setting that works against an ordinary self-signed
+		// internal database. Verifying is better and is one config field
+		// away: `verify-full` is in the schema's enum with the rest.
+		//
+		// Cleartext stays available — it is `disable`, written down, in the
+		// flow document, where a reviewer can see it.
+		c.SSLMode = "require"
 	}
 	return nil
 }

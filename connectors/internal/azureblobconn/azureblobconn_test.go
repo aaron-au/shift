@@ -370,9 +370,12 @@ func TestValidateAuth(t *testing.T) {
 		wantErr bool
 	}{
 		{"no credentials", `{"container":"c"}`, true},
-		{"account without key", `{"account":"a","container":"c"}`, true},
-		{"account+key no container", `{"account":"a","account_key":"k"}`, true},
-		{"account+key+container", `{"account":"a","account_key":"k","container":"c"}`, false},
+		{"account without key", `{"account":"acct1","container":"c"}`, true},
+		{"account+key no container", `{"account":"acct1","account_key":"k"}`, true},
+		{"account+key+container", `{"account":"acct1","account_key":"k","container":"c"}`, false},
+		// The account becomes the service hostname, so it is checked against
+		// Azure's own naming rule (account_test.go).
+		{"account that is not an account name", `{"account":"acct.attacker.example","account_key":"k","container":"c"}`, true},
 		{"connection string+container", `{"connection_string":"cs","container":"c"}`, false},
 		{"sas url only", `{"sas_url":"https://x/c?sig=y"}`, false},
 	}

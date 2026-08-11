@@ -208,7 +208,7 @@ func TestBuildMessageHeadersAndInjectionDefense(t *testing.T) {
 	now := time.Date(2026, 7, 25, 12, 0, 0, 0, time.UTC)
 	// A subject carrying CRLF must not inject a header.
 	msg := buildMessage("ops@example.com", []string{"a@example.com"}, nil,
-		"Alert\r\nBcc: attacker@evil.com", "hello\nworld", now)
+		"Alert\r\nBcc: attacker@evil.com", "hello\nworld", messageID("ops@example.com"), now)
 	parsed, err := mail.ReadMessage(strings.NewReader(string(msg)))
 	if err != nil {
 		t.Fatalf("parse: %v", err)

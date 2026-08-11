@@ -25,7 +25,15 @@ import (
 func Connector() sdk.Connector {
 	return sdk.Connector{
 		Name:    "smtp",
-		Version: "0.1.0",
+		Version: "0.2.0",
+		// behaviour-change: a message's Message-ID is now DERIVED from the
+		// task's idempotency key and the message's ordinal instead of being
+		// random per send. Hub tasks are at-least-once (ADR-0002), so a
+		// re-dispatched attempt sends the same emails again — and a random id
+		// made the second copy indistinguishable from new mail to every
+		// system and person downstream. Same config surface, and the config
+		// gains only the runner-injected idempotency_key.
+		Compat: "behaviour-change",
 		Meta: &sdk.ConnectorMeta{
 			Description: "Send email over SMTP (AUTH + STARTTLS). One email per incoming record; subject/body are $field templates. Network-guarded.",
 			Category:    "messaging",
@@ -83,6 +91,13 @@ type config struct {
 	StartTLS       *bool `json:"starttls"`
 	AllowLocal     bool  `json:"allow_local"`
 	TimeoutSeconds int   `json:"timeout_seconds"`
+	// IdempotencyKey is injected by the runner from the hub task (ADR-0002/
+	// 0009), never authored. Each message's Message-ID is derived from it and
+	// the message's ordinal, so a re-dispatched attempt reproduces the same
+	// identifiers rather than sending mail that looks new. See
+	// stableMessageID: an email is the side effect this platform cannot take
+	// back, so the header receiving systems dedupe on has to be stable.
+	IdempotencyKey string `json:"idempotency_key"`
 }
 
 // parseConfig unmarshals and validates the send configuration.

@@ -19,6 +19,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"syscall"
 	"time"
 
@@ -37,8 +38,14 @@ import (
 func Connector() sdk.Connector {
 	return sdk.Connector{
 		Name:    "azureblob",
-		Version: "0.5.0",
-		// Bounds gzip inflation on download (TC-020). This REFUSES input that
+		Version: "0.6.0",
+		// 0.6.0 checks the account name against Azure's own rule before it is
+		// interpolated into the service host. An account is not a label — it
+		// decides which HOST the connector talks to, and the network guard
+		// only sees the address that comes out of the URL. Refuses nothing
+		// Azure would issue; refuses a config that used to be accepted.
+		//
+		// 0.5.0 bounds gzip inflation on download (TC-020). This REFUSES input that
 		// was previously accepted — measured, a blob of 1,822,535 wire bytes
 		// inflated to 512 MiB and 7,780,738 records and completed with no
 		// error — so it is a behaviour change even though the config surface
@@ -157,6 +164,37 @@ func (c *config) validateAuth() error {
 	// the container named explicitly.
 	if c.SASURL == "" && c.Container == "" {
 		return errors.New("azureblob: container is required")
+	}
+	if err := validateAccountName(c.Account); err != nil {
+		return err
+	}
+	return nil
+}
+
+// accountName is Azure's own rule for a storage account: 3–24 characters,
+// lowercase letters and digits only.
+var accountName = regexp.MustCompile(`^[a-z0-9]{3,24}$`)
+
+// validateAccountName checks the account before it is interpolated into the
+// service host.
+//
+// serviceURL builds "https://<account>.blob.core.windows.net/" by
+// substitution, so an unchecked account is a string that decides which HOST
+// this connector talks to: "evil.example.com/x" or "acct.blob.core.windows.net
+// @attacker.example" both parse into a URL pointing somewhere else. The
+// network guard sees only the address that comes out of that, so it cannot
+// tell the difference between a redirected request and an intended one.
+//
+// Checking against Azure's own naming rule refuses nothing legitimate: an
+// account name that fails this is not an account name Azure would issue.
+func validateAccountName(account string) error {
+	if account == "" {
+		return nil // not the account-key mode
+	}
+	if !accountName.MatchString(account) {
+		return errors.New("azureblob: account must be 3-24 lowercase letters and " +
+			"digits (Azure's own rule); it becomes the service hostname, so anything " +
+			"else would choose a different host")
 	}
 	return nil
 }
