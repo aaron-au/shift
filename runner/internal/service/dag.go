@@ -13,6 +13,7 @@ import (
 	"github.com/aaron-au/shift/engine/stream"
 	"github.com/aaron-au/shift/pkg/flowdoc"
 	"github.com/aaron-au/shift/runner/internal/flow"
+	"github.com/aaron-au/shift/runner/internal/task"
 )
 
 // The general v3 DAG compiler (ADR-0029 §2, issue #59).
@@ -55,6 +56,9 @@ type stageResult struct {
 	rep      stream.Report
 	stopped  bool
 	stopStep string
+	// verify is the account of a @verify node's partition (ADR-0053 §6), nil
+	// on every other stage.
+	verify *task.VerifyReport
 }
 
 // dagRun is the compilation and execution state for one multi-path task.
@@ -270,7 +274,11 @@ func (r *dagRun) buildFanOut(id string) error {
 
 	fo := r.plan.Nodes[id]
 	succ := r.plan.Data[id]
-	isRouter := fo.Type == "router"
+	// A router and a verify node are both PARTITIONS: each record goes to
+	// exactly one arm, so a branch owns its batch and needs no copy. A tee is
+	// a broadcast and does not. (verify is a router whose predicate is a
+	// schema — ADR-0053 §1 adds a node, not an execution concept.)
+	isPartition := fo.Type == "router" || fo.Type == flowdoc.VerifyType
 
 	// Which merge nodes does more than one of THIS fan-out's branches feed?
 	// That is the deadlock condition for a blocking merge (TC-029): the join
@@ -359,7 +367,7 @@ func (r *dagRun) buildFanOut(id string) error {
 			// partition batch) and for an op-less branch straight to a sink.
 			// A branch with ops, or one whose sink is a pipe (which copies
 			// anyway), leaves it false.
-			Shared: isRouter || (len(segOps) == 0 && end.Type == "sink"),
+			Shared: isPartition || (len(segOps) == 0 && end.Type == "sink"),
 			Build: func(bs stream.Source) *stream.Pipeline {
 				// Each branch samples too: on a fan-out, "which branch did
 				// this record take" is unanswerable from the upstream sample
@@ -374,8 +382,15 @@ func (r *dagRun) buildFanOut(id string) error {
 		return err
 	}
 	var match func(record.Value) int
-	if isRouter {
+	var verify *verifyCounter
+	switch fo.Type {
+	case "router":
 		match, err = compileRouter(fo, succ)
+		if err != nil {
+			return err
+		}
+	case flowdoc.VerifyType:
+		match, verify, err = compileVerify(fo)
 		if err != nil {
 			return err
 		}
@@ -383,7 +398,7 @@ func (r *dagRun) buildFanOut(id string) error {
 	r.stages = append(r.stages, func(ctx context.Context) (stageResult, error) {
 		var frep stream.FanoutReport
 		var runErr error
-		if isRouter {
+		if isPartition {
 			frep, runErr = stream.RunRouter(ctx, upstream, branches, match, stream.FanoutOptions{})
 		} else {
 			frep, runErr = stream.RunTee(ctx, upstream, branches, stream.FanoutOptions{})
@@ -392,6 +407,9 @@ func (r *dagRun) buildFanOut(id string) error {
 		for _, br := range frep.Branches {
 			out.rep.Ops = append(out.rep.Ops, br.Ops...)
 			out.rep.RecordsOut += br.RecordsOut
+		}
+		if verify != nil {
+			out.verify = verify.report(id)
 		}
 		return out, runErr
 	})
@@ -457,6 +475,9 @@ func (r *dagRun) run(ctx context.Context) (execResult, error) {
 		res.rep.RecordsOut += sr.rep.RecordsOut
 		if sr.stopped {
 			res.stopped, res.stopStep = true, sr.stopStep
+		}
+		if sr.verify != nil {
+			res.verified = append(res.verified, *sr.verify)
 		}
 	}
 	for _, c := range r.confirmers {

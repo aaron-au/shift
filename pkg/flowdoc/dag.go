@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/aaron-au/shift/engine/record"
+	"github.com/aaron-au/shift/engine/schema"
 )
 
 // This file lowers the v3 flow model (ADR-0029) — fan-out (tee/router) and
@@ -50,6 +51,40 @@ func (s *Step) validateStructural() error {
 			if err := validatePredicate(r.Path, r.Cmp, r.Value); err != nil {
 				return fmt.Errorf("route %d: %w", i, err)
 			}
+		}
+	case VerifyType:
+		if len(s.Schema) == 0 {
+			return errors.New("verify needs a schema")
+		}
+		// Compiled HERE, at document validation, so a schema that cannot
+		// compile is a 422 the author sees while editing. Deferring it to the
+		// run would turn "this schema is malformed" into "every record was
+		// rejected", which is indistinguishable from the supplier having
+		// broken their contract — the one diagnosis this node exists to make
+		// (ADR-0053 §5).
+		if _, err := schema.Compile(s.Schema); err != nil {
+			return fmt.Errorf("verify schema: %w", err)
+		}
+		if s.Valid == "" {
+			return errors.New("verify needs a valid target")
+		}
+		// "Recover from bad data" with nowhere to put it is "lose bad data
+		// quietly", and quietly is the property being removed. An author who
+		// genuinely wants rejects discarded wires @discard and that reads as a
+		// decision (ADR-0053 §1).
+		if s.Invalid == "" {
+			return errors.New("verify needs an invalid target: say where rejected " +
+				"records go, even if the answer is a @discard sink")
+		}
+		if s.Valid == s.Invalid {
+			return errors.New("verify sends valid and invalid records to the same " +
+				"target, which verifies nothing")
+		}
+		if s.OnSuccess != "" || s.OnComplete != "" {
+			return errors.New("verify fans out via valid/invalid; it must not also have onSuccess/onComplete")
+		}
+		if len(s.Branches) > 0 || len(s.Routes) > 0 || len(s.Inputs) > 0 || s.Mode != "" || s.On != nil {
+			return errors.New("verify takes only schema, valid and invalid")
 		}
 	case "merge":
 		if len(s.Inputs) < 2 {
@@ -118,6 +153,10 @@ func (s *Step) dataSuccessors() ([]string, error) {
 			outs = append(outs, s.Default)
 		}
 		return outs, nil
+	case VerifyType:
+		// A two-arm partition, valid first. The ORDER is the contract the
+		// runner's predicate indexes into (arm 0 = valid, arm 1 = invalid).
+		return []string{s.Valid, s.Invalid}, nil
 	default:
 		// Ordinary source / transform / merge / connector-sink step. Branches
 		// on such a step is sugar for an implicit tee.

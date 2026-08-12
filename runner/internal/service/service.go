@@ -366,6 +366,11 @@ func (s *Service) run(id string, doc *flow.Document, o SubmitOpts) {
 		t.Phases.BindMS = res.bindMS
 		t.Phases.TotalMS = float64(end.Sub(t.Submitted).Nanoseconds()) / 1e6
 		t.Captured = res.captured // useful on success and failure alike
+		// Verification counts are recorded on FAILURE as well as success: a
+		// run that died at its sink still learned something true about the
+		// records that reached the verify node, and "how much of it was
+		// valid" is exactly the question asked after a failure.
+		t.Verified = res.verified
 		if err != nil {
 			t.State = task.StateFailed
 			t.Error = redact(err.Error())
@@ -420,6 +425,9 @@ type execResult struct {
 	// nil when the flow is not resume-eligible or the source reported none.
 	checkpoint []byte
 	captured   []task.StepCapture
+	// verified is one report per @verify node (ADR-0053 §6): counts and
+	// rejection reasons, no values, so it may travel to the hub.
+	verified []task.VerifyReport
 }
 
 // classify resolves an execution's terminal result (ADR-0031 §1) and folds a

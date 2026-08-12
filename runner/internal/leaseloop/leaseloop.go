@@ -308,6 +308,19 @@ func resultOf(lt task.Task, localID string) hubclient.Result {
 	for _, op := range lt.Ops {
 		res.Ops = append(res.Ops, hubclient.OpStat(op))
 	}
+	for _, v := range lt.Verified {
+		vr := hubclient.VerifyReport{
+			Step: v.Step, In: v.In, Passed: v.Passed,
+			Rejected: v.Rejected, Overflow: v.Overflow,
+		}
+		for _, r := range v.Reasons {
+			vr.Reasons = append(vr.Reasons, hubclient.VerifyReasonCount{
+				VerifyReason: hubclient.VerifyReason{Path: r.Path, Rule: r.Rule},
+				Count:        r.Count,
+			})
+		}
+		res.Verified = append(res.Verified, vr)
+	}
 	return res
 }
 

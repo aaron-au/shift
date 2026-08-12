@@ -183,6 +183,39 @@ type Result struct {
 
 	// Phases is the fixed-width "where did the time go" record (ADR-0020).
 	Phases Phases `json:"phases,omitempty"`
+
+	// Verified is one account per @verify node: how many records passed, how
+	// many were rejected, and under which (field path, rule) pairs
+	// (ADR-0053 §6). Like Stopped above it rides in the opaque result JSON,
+	// so it needs no hub schema change.
+	//
+	// It is safe to send BECAUSE it carries no values. A path and a JSON
+	// Schema keyword are metadata; the record that failed is payload, and the
+	// hub holds none (ADR-0016). An author who needs the values has test-mode
+	// capture, which is runner-only (ADR-0014).
+	Verified []VerifyReport `json:"verified,omitempty"`
+}
+
+// VerifyReport, VerifyReasonCount and VerifyReason mirror the runner's task
+// types in API form. Field layout must stay identical so the lease loop can
+// convert directly.
+type VerifyReport struct {
+	Step     string              `json:"step"`
+	In       int64               `json:"in"`
+	Passed   int64               `json:"passed"`
+	Rejected int64               `json:"rejected"`
+	Reasons  []VerifyReasonCount `json:"reasons,omitempty"`
+	Overflow int64               `json:"overflow,omitempty"`
+}
+
+type VerifyReasonCount struct {
+	VerifyReason
+	Count int64 `json:"count"`
+}
+
+type VerifyReason struct {
+	Path string `json:"path"`
+	Rule string `json:"rule"`
 }
 
 // Phases mirrors task.Phases in API form.

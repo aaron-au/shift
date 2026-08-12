@@ -44,10 +44,40 @@ const MaxViolations = 50
 type Violation struct {
 	// Path is a JSON Pointer to the offending value ("" is the document root).
 	Path string
+	// Rule names the keyword that rejected the value — "type", "required",
+	// "enum", "minimum"… It is a fixed vocabulary (the Rule* constants), which
+	// makes a violation countable and machine-readable.
+	//
+	// Path and Rule are METADATA: a field name and a keyword. Message is not —
+	// it quotes the value, deliberately, because a violation's first audience
+	// is the caller who just sent the data (ADR-0042 §4) and their own value is
+	// the most useful thing to show them. Anything that reports violations
+	// ONWARD — to the hub, to a log, to an execution report — must use Path and
+	// Rule and drop Message, because the hub holds no payload (ADR-0016,
+	// ADR-0053 §6).
+	Rule string
 	// Message says what was expected and what was found, in that order, so it
 	// reads usefully when concatenated after the path.
 	Message string
 }
+
+// The rule vocabulary. These are JSON Schema keyword names, so a report keyed
+// by them needs no translation table to be understood.
+const (
+	RuleType                 = "type"
+	RuleConst                = "const"
+	RuleEnum                 = "enum"
+	RuleRequired             = "required"
+	RuleAdditionalProperties = "additionalProperties"
+	RuleMinItems             = "minItems"
+	RuleMaxItems             = "maxItems"
+	RuleMinLength            = "minLength"
+	RuleMaxLength            = "maxLength"
+	RulePattern              = "pattern"
+	RuleFormat               = "format"
+	RuleMinimum              = "minimum"
+	RuleMaximum              = "maximum"
+)
 
 func (v Violation) String() string {
 	if v.Path == "" {
@@ -157,7 +187,7 @@ func (e *evaluator) pointer() string {
 	return string(dst)
 }
 
-func (e *evaluator) fail(format string, args ...any) {
+func (e *evaluator) fail(rule, format string, args ...any) {
 	if e.full {
 		return
 	}
@@ -165,7 +195,11 @@ func (e *evaluator) fail(format string, args ...any) {
 		e.full = true
 		return
 	}
-	e.out = append(e.out, Violation{Path: e.pointer(), Message: fmt.Sprintf(format, args...)})
+	e.out = append(e.out, Violation{
+		Path:    e.pointer(),
+		Rule:    rule,
+		Message: fmt.Sprintf(format, args...),
+	})
 }
 
 func (e *evaluator) done() bool {
@@ -183,16 +217,16 @@ func (e *evaluator) eval(n *node, v record.Value) {
 		}
 	}
 	if n.types != 0 && !n.types.matches(v) {
-		e.fail("expected %s, got %s", n.types, describe(v))
+		e.fail(RuleType, "expected %s, got %s", n.types, describe(v))
 		// Every other assertion is type-specific, so continuing would produce
 		// a second, confusing complaint about the same value.
 		return
 	}
 	if n.konst != nil && !n.konst.equal(v) {
-		e.fail("expected the constant %s, got %s", n.konst, describe(v))
+		e.fail(RuleConst, "expected the constant %s, got %s", n.konst, describe(v))
 	}
 	if n.enum != nil && !n.enumHas(v) {
-		e.fail("expected one of %s, got %s", n.enumList(), describe(v))
+		e.fail(RuleEnum, "expected one of %s, got %s", n.enumList(), describe(v))
 	}
 
 	switch v.Kind() {
@@ -218,7 +252,7 @@ func (e *evaluator) evalObject(n *node, v record.Value) {
 		if _, ok := v.Field(req); !ok {
 			// The conversion allocates, and only ever on this failure path.
 			e.push([]byte(req))
-			e.fail("required property is missing")
+			e.fail(RuleRequired, "required property is missing")
 			e.pop()
 			if e.done() {
 				return
@@ -238,7 +272,7 @@ func (e *evaluator) evalObject(n *node, v record.Value) {
 			e.pop()
 		case n.hasAddl && !n.addlAllowed:
 			e.push(v.KeyAt(i))
-			e.fail("property is not allowed here")
+			e.fail(RuleAdditionalProperties, "property is not allowed here")
 			e.pop()
 		}
 		if e.done() {
@@ -249,10 +283,10 @@ func (e *evaluator) evalObject(n *node, v record.Value) {
 
 func (e *evaluator) evalArray(n *node, v record.Value) {
 	if n.minItems != nil && v.Len() < *n.minItems {
-		e.fail("expected at least %d items, got %d", *n.minItems, v.Len())
+		e.fail(RuleMinItems, "expected at least %d items, got %d", *n.minItems, v.Len())
 	}
 	if n.maxItems != nil && v.Len() > *n.maxItems {
-		e.fail("expected at most %d items, got %d", *n.maxItems, v.Len())
+		e.fail(RuleMaxItems, "expected at most %d items, got %d", *n.maxItems, v.Len())
 	}
 	if n.items == nil {
 		return
@@ -273,17 +307,17 @@ func (e *evaluator) evalString(n *node, v record.Value) {
 		// bytes would reject a legitimate 20-character name written in Greek.
 		count := utf8Count(v.Bytes())
 		if n.minLength != nil && count < *n.minLength {
-			e.fail("expected at least %d characters, got %d", *n.minLength, count)
+			e.fail(RuleMinLength, "expected at least %d characters, got %d", *n.minLength, count)
 		}
 		if n.maxLength != nil && count > *n.maxLength {
-			e.fail("expected at most %d characters, got %d", *n.maxLength, count)
+			e.fail(RuleMaxLength, "expected at most %d characters, got %d", *n.maxLength, count)
 		}
 	}
 	if n.pattern != nil && !n.pattern.Match(v.Bytes()) {
-		e.fail("expected a value matching %q", n.pattern.String())
+		e.fail(RulePattern, "expected a value matching %q", n.pattern.String())
 	}
 	if n.format != formatNone && !n.format.valid(v.Bytes()) {
-		e.fail("expected a valid %s", n.format)
+		e.fail(RuleFormat, "expected a valid %s", n.format)
 	}
 }
 
@@ -293,10 +327,10 @@ func (e *evaluator) evalNumber(n *node, v record.Value) {
 	}
 	x := v.Float() // widens KindInt
 	if n.minimum != nil && x < *n.minimum {
-		e.fail("expected a value >= %s, got %s", num(*n.minimum), describe(v))
+		e.fail(RuleMinimum, "expected a value >= %s, got %s", num(*n.minimum), describe(v))
 	}
 	if n.maximum != nil && x > *n.maximum {
-		e.fail("expected a value <= %s, got %s", num(*n.maximum), describe(v))
+		e.fail(RuleMaximum, "expected a value <= %s, got %s", num(*n.maximum), describe(v))
 	}
 }
 

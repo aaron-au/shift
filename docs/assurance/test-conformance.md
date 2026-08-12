@@ -500,8 +500,8 @@ shape elsewhere.
 | TC-022 | **Structural depth/width cannot exhaust the stack or the arena** — deep nesting, a record with a million fields, XML entity expansion (billion laughs), pathological schemas | Depth: `MaxDepth` on `ndjson`/`xmlf`, `maxXMLDepth` on `soapconn`. **Width: `maxXMLElements` (`soapconn/width_test.go`)** | 🟡 **soapconn closed 2026-08-10 — 1,600,101 wire bytes allocated 421 MiB and SUCCEEDED; now 35 MiB and refused.** Residual: TC-018's `$ref` 2^n expansion is the same class in `engine/schema`, and `ndjson`/`xmlf` width is bounded only indirectly by the per-line/segment caps | 🟡 |
 | TC-023 | **Path/name handling from a remote listing is safe** — `../`, absolute paths, symlinks, NUL/control characters, zip-slip | `hostilenames_test.go` in all five file/object connectors | **Closed 2026-08-09. Found an FTP command injection (CWE-93) and zip-slip in two listings — all fixed.** See the closure note | ✅ |
 | TC-024 | **Encoding hostility degrades, never corrupts** — invalid UTF-8, mixed encodings, BOMs, NUL bytes, lone surrogates. The record model must not silently produce mojibake a customer later trusts | Partly covered by the TC-003 fuzz seeds; no explicit assertion about what a customer *receives* | ⬜ |
-| TC-025 | **A single bad record does not destroy the run.** The customer's stated need: "recover/ignore invalid data" | **ADR-0053 written 2026-08-09** — `@verify` is a router whose predicate is a schema; rejects route down an ordinary edge to a destination the developer owns | Designed, not built. No test can close this until the node exists | ⬜ |
-| TC-026 | **The customer is told what was rejected and why.** Assurance that delivered data was valid | **ADR-0053 §6** — per-step counts and rejection reasons (field path + failed rule). Field names and rule ids are metadata; values never appear, so it rides the execution report without touching the two-plane split | Designed, not built | ⬜ |
+| TC-025 | **A single bad record does not destroy the run.** The customer's stated need: "recover/ignore invalid data" | `runner/internal/service/verify_test.go` — `TestABadRecordDoesNotDestroyTheRun` (six records, two rejected, task **completed**) and `TestTheRejectsGoWhereTheAuthorSaid` (the rejects arrive at the destination the author wired, and the valid records do not); `pkg/flowdoc/verify_test.go` for the refusals | **Closed 2026-08-11 — BUILT.** ADR-0053's `verify` node: a router with two arms whose predicate is a compiled schema. The counts test cannot see the arms being swapped (the counter records what the schema said, not which arm a record took), which is why the destination test exists — checked rather than assumed | ✅ |
+| TC-026 | **The customer is told what was rejected and why.** Assurance that delivered data was valid | `TestTheRejectionAccountNamesTheRuleAndNeverTheValue` (three distinct (path, rule) reasons, most-frequent first, and the whole task record swept for the rejected value), `TestTheReasonBreakdownIsCappedButTheTotalsAreNot`, `TestARecordFailingSeveralRulesIsOneRejection`, `TestVerificationIsReportedEvenWhenTheRunFails` | **Closed 2026-08-11 — BUILT.** Counts plus rejections keyed by (field path, JSON Schema keyword). `engine/schema.Violation` gained a `Rule` field for it: the existing `Message` quotes the value on purpose (it goes back to the CALLER who sent it, ADR-0042 §4) and is therefore exactly what a hub-bound report must not carry (TC-036) | ✅ |
 
 **TC-022 note (2026-08-10) — the third structural dimension.**
 
@@ -601,7 +601,7 @@ is that three copies drift.
 (refuses what it previously accepted), s3 0.4.0 → 0.5.0 (a gzip object now reads
 instead of failing at byte one).
 
-**TC-025/TC-026 were product gaps; they now have a design.** ADR-0053 settles
+**TC-025/TC-026 were product gaps; they are now BUILT (2026-08-11).** ADR-0053 settles
 it, and the shape it does NOT take is the point: a quarantine facility owned by
 the platform was designed and rejected, because every version of it grows a
 store, a retention policy and an eviction story — a queue holding customer
@@ -691,5 +691,12 @@ Remaining, in agreed order:
 11. **TC-031**, **TC-019** residual, **TC-021** — small and contained
 12. **TC-002** metric-name conformance, **TC-024** encoding hostility, **TC-035** e2e load sensitivity
 13. ~~**TC-030**, **TC-032**~~ — **decided and done 2026-08-10**
-14. **TC-025**/**TC-026** — build ADR-0053, whose three open questions are now
-    resolved (see the ADR's "Resolved" section)
+14. ~~**TC-025**/**TC-026**~~ — **built and closed 2026-08-11.** The `verify`
+    node exists end to end: document model + validation (`pkg/flowdoc`),
+    two-arm partition execution (`runner/internal/service/verify.go`), counts
+    reported to the hub through the opaque result JSON. What is deferred is the
+    STUDIO surface for authoring it (schema editor, "seed from connector"),
+    which is UI work on a mechanism that already runs
+15. **New rows opened by this sweep:** TC-036 (payload in failure messages),
+    TC-037 (connector environment), TC-038/039/040 (connector delivery,
+    credential transport, config-chosen host) — all closed 2026-08-11

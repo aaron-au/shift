@@ -179,6 +179,35 @@ stream itself to more than one place. Three step types:
 - `merge` — `inputs: [a, b, …]` with `mode: concat` (unordered union) or
   `mode: join` (keyed, `on: {left, right}`, `type: inner|left`, matched
   build record nested under `as` so field names never collide).
+- `verify` — `schema` (a pinned JSON Schema) + `valid` and `invalid`
+  (ADR-0053). A router with two arms whose predicate is `engine/schema`, so it
+  adds a node and **no execution concept**: the arms conserve records exactly
+  as a router's do.
+
+**Three things about `verify` are the design, not detail.**
+
+*The `invalid` arm is mandatory.* "Recover from bad data" with nowhere to put
+it is "lose bad data quietly", and quietly is the property being removed. An
+author who wants rejects dropped wires `@discard` — which reads as a decision.
+The reject destination is an ordinary edge to an ordinary sink, so the platform
+gains no store, no retention policy and no new place customer data can rest.
+
+*The schema is compiled at PUBLISH, not per record.* A schema that failed to
+compile and was treated as "nothing matches" would route 100% of traffic to the
+reject arm and look exactly like the supplier having broken their contract —
+the one diagnosis this node exists to make. `flowdoc` compiles it during
+validation, so a bad schema is a 422 while editing.
+
+*The report is counts.* Each verify node contributes `{in, passed, rejected}`
+plus rejections keyed by **(field path, rule)** — `required`, `enum`,
+`minimum`. Paths and rule names are metadata, so this travels to the hub with
+the execution report; the failing VALUES never do (ADR-0016). Its size is
+bounded by the schema rather than the traffic: a million rejections produce the
+same report as ten. The one exception is a schema whose paths come from the
+data (`additionalProperties`, array items), which is why the breakdown has a
+cap and an explicit `overflow` count rather than a silent truncation. Values
+are available through test-mode capture (ADR-0014) — runner-only, bounded,
+redacted, ephemeral.
 
 `Document.Plan()` returns `Multi: true` with `Nodes`/`Data`/`Sources`/`Sinks`
 populated and `Main` nil. Linear and v2 documents leave those zero-valued and

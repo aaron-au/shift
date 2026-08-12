@@ -362,6 +362,12 @@ func (d *Document) GraphView() (*GraphView, error) {
 				if s.Default != "" {
 					g.Edges = append(g.Edges, GraphEdge{s.ID, s.Default, "route"})
 				}
+			case VerifyType:
+				// Labelled distinctly from a route so the canvas can SHOW where
+				// rejects go — "where does bad data end up" answered by looking
+				// at the flow is the point of the node (ADR-0053 §1).
+				g.Edges = append(g.Edges, GraphEdge{s.ID, s.Valid, "valid"})
+				g.Edges = append(g.Edges, GraphEdge{s.ID, s.Invalid, "invalid"})
 			default:
 				for _, b := range s.Branches { // tee node or branches-sugar step
 					g.Edges = append(g.Edges, GraphEdge{s.ID, b, "branch"})
