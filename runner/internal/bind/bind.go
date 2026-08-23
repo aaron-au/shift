@@ -51,8 +51,9 @@ type Connection struct {
 
 // Grant is the task-scoped secret capability the hub issued for this attempt
 // (ADR-0055). Its zero value means "this path holds no grant yet" — the
-// runner-direct paths (webhook, direct execute, synchronous run) have no lease
-// and must obtain one from the hub, which their Fetch does.
+// runner-direct paths (webhook, direct execute, synchronous run, gateway
+// ingress) have no lease, so their Fetch declares the execution to the hub and
+// spends the intent the hub authorizes for it.
 //
 // It is a distinct type from hubclient.TaskGrant, with identical fields, so
 // this package keeps its one dependency (flowdoc) and stays a pure document
@@ -121,9 +122,10 @@ func New(fetch Fetch) *Binder { return &Binder{fetch: fetch} }
 //
 // grant is the capability the hub issued for THIS attempt (ADR-0055). The
 // queue path passes the one that came with its lease; the runner-direct paths
-// pass the zero value and their Fetch obtains one from the hub against the
-// document's flow name. Either way it is a value handed in at the call site,
-// so a new execution path cannot silently inherit another attempt's authority.
+// pass the zero value and their Fetch declares the execution, taking whatever
+// the hub authorizes for this runner. Either way it is a value handed in at
+// the call site, so a new execution path cannot silently inherit another
+// attempt's authority.
 func (b *Binder) Apply(ctx context.Context, grant Grant, doc *flowdoc.Document) (*flowdoc.Document, []string, error) {
 	conns := doc.Connections()
 	refs, err := doc.SecretRefs()

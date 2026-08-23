@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/aaron-au/shift/hub/internal/store"
 	"github.com/aaron-au/shift/pkg/flowdoc"
@@ -31,12 +30,6 @@ import (
 // remembers it in another.
 const taskGrantHeader = "X-Shift-Task-Grant"
 
-// nonQueueGrantTTL bounds a grant issued for a webhook / direct / synchronous
-// execution (ADR-0055 §3). There is no lease to expire with, so it gets a
-// short life of its own: long enough for the runner to turn round one resolve
-// call, far too short to be worth stealing.
-const nonQueueGrantTTL = 2 * time.Minute
-
 // errGrantRequired is what a resolve request without a grant is told. It names
 // the header, because the only caller that can hit it is a runner older than
 // ADR-0055 and its operator needs to know the fix is an upgrade.
@@ -61,28 +54,44 @@ func parseTaskGrant(r *http.Request) (id, token string, ok bool) {
 	return id, token, true
 }
 
-// consumeGrant verifies the presented grant against live state and marks it
-// consumed, returning what it authorized.
+// errHandled means a decrypt callback has already written the response. It
+// travels back out through the store call so the grant is left unspent, and
+// the helper knows not to write a second status line over the first.
+var errHandled = errors.New("api: response already written")
+
+// resolveUnderGrant verifies the presented grant, loads what the request asked
+// for, runs decrypt, and spends the grant LAST.
 //
-// Single use, by design (ADR-0055 §2): the runner resolves exactly once per
-// attempt, so a second call against the same grant is a bug or a replay and
-// both should be loud. Every outcome is audited — the successful ones because
-// a decryption happened, the refusals because a refusal is the interesting
-// event.
-func (a *api) consumeGrant(w http.ResponseWriter, r *http.Request, secrets, connections []string) (store.GrantedNames, bool) {
+// The order is the fix for the 2026-08-23 review's second finding. It used to
+// verify-and-consume, then do the work; a connection deleted mid-flight or a
+// KEK provider having a bad minute therefore burned the runner's ONE use on a
+// request that returned nothing, and the runner failed the task instead of
+// retrying under its still-live lease. Now a failure anywhere before the last
+// step leaves the grant unspent.
+//
+// Single use is unchanged (ADR-0055 §2): the conditional UPDATE inside the
+// store call is the arbiter, and it re-runs every check first.
+func (a *api) resolveUnderGrant(
+	w http.ResponseWriter, r *http.Request,
+	secrets, connections []string,
+	decrypt func(*store.GrantedResolve) error,
+) (*store.GrantedResolve, bool) {
 	id, token, ok := parseTaskGrant(r)
 	if !ok {
 		_ = a.st.Audit(r.Context(), actor(r), "task_grant.denied", "", map[string]any{
 			"reason": "no grant presented",
 		})
 		writeErrCode(w, http.StatusForbidden, "task_grant_required", errGrantRequired)
-		return store.GrantedNames{}, false
+		return nil, false
 	}
-	granted, err := a.st.ConsumeTaskGrant(r.Context(), store.GrantRequest{
+	res, err := a.st.ResolveUnderGrant(r.Context(), store.GrantRequest{
 		ID: id, Token: token, RunnerID: runnerID(r),
 		Secrets: secrets, Connections: connections,
-	})
-	if errors.Is(err, store.ErrGrantDenied) {
+	}, decrypt)
+	switch {
+	case errors.Is(err, errHandled):
+		return nil, false
+	case errors.Is(err, store.ErrGrantDenied):
 		// The reason is recorded, not returned. Telling the caller which check
 		// failed hands them an oracle — "wrong runner" versus "already
 		// consumed" versus "no such grant" maps out the table one request at a
@@ -91,39 +100,106 @@ func (a *api) consumeGrant(w http.ResponseWriter, r *http.Request, secrets, conn
 			"reason": strings.TrimPrefix(err.Error(), store.ErrGrantDenied.Error()+": "),
 		})
 		writeErrCode(w, http.StatusForbidden, "task_grant_denied", errGrantDenied)
-		return store.GrantedNames{}, false
+		return nil, false
+	}
+	if missing, ok := errors.AsType[*store.MissingConnectionsError](err); ok {
+		// A 404 and not a refusal: the grant was good, the connection is gone.
+		// The grant is still unspent, so a runner that loses a race with an
+		// operator's delete can retry once the flow is fixed.
+		writeErrCode(w, http.StatusNotFound, "connection_missing",
+			fmt.Errorf("unknown connection(s): %s", strings.Join(missing.Names, ", ")))
+		return nil, false
+	}
+	if bad, ok := errors.AsType[*store.ConnectionConfigError](err); ok {
+		writeErr(w, http.StatusUnprocessableEntity, bad)
+		return nil, false
 	}
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, errors.New("task grant verification failed"))
-		return store.GrantedNames{}, false
+		return nil, false
 	}
 	_ = a.st.Audit(r.Context(), actor(r), "task_grant.consume", id, map[string]any{
-		"task": granted.TaskID, "flow": granted.FlowName,
-		"secrets": secrets, "connections": connections,
+		"task": res.TaskID, "flow": res.FlowName,
+		"secrets": res.SecretNames, "connections": connections,
 	})
-	return granted, true
+	return res, true
 }
 
 // errGrantDenied is the single message every failed grant check returns —
 // deliberately uninformative, for the same reason errUnauthorized is.
 var errGrantDenied = errors.New("task grant denied")
 
-// issueTaskGrant is the non-queue capability endpoint (ADR-0055 §3).
+// errIntentDenied is the single message every failed intent check returns.
+// Uninformative on purpose: "no such flow", "not published" and "not assigned
+// to you" told apart let a compromised runner enumerate the tenant's flows,
+// which is the map an attacker wants before picking a target.
+var errIntentDenied = errors.New(
+	"no published flow of that name is assigned to this runner (ADR-0055 §3)")
+
+// openExecutionIntent declares one non-queue execution and asks the hub to
+// authorize it (ADR-0055 §3).
 //
-// Webhook, direct and synchronous executions never enter the hub queue
-// (ADR-0016), so they have no lease to hang a grant on. They get one issued
-// against a flow document the hub ALREADY HOLDS under the requested name — the
-// hub owns the secrets, so the hub decides what a run of that flow may reach.
+// This endpoint exists because of what the first cut got wrong. Webhook,
+// gateway, direct and synchronous executions never enter the hub queue
+// (ADR-0016), so they have no lease — and the original design filled that gap
+// with the runner's own word: POST a flow NAME, get a grant covering the union
+// of every stored version under it. That authorized any flow a runner could
+// name, including flows it was never given, and it authorized DRAFTS, so
+// flows:write became a route to every runner's secrets.
 //
-// This costs one real capability and closes a real hole. A document submitted
-// straight to a runner's control API referencing a secret that no stored
-// version of that flow references now fails with an error naming the missing
-// reference. That is correct: accepting the runner's word for what its
-// document mentions would make the runner's control API a secret-exfiltration
-// API, which is exactly what it must not be.
+// An intent replaces the assertion with a decision. The hub answers from what
+// it owns: is there a published version of this flow, and does this hub
+// currently expose that flow to THIS runner — as an enabled webhook, or as a
+// gateway route whose selector its hub-asserted labels satisfy? The version is
+// pinned into the intent, so the grant that follows is computed from one
+// document rather than a union.
+func (a *api) openExecutionIntent(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ID       string `json:"id"`
+		FlowName string `json:"flow_name"`
+	}
+	if err := readBody(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.ID == "" {
+		writeErr(w, http.StatusUnprocessableEntity,
+			errors.New("id is required: it is the invocation this intent authorizes"))
+		return
+	}
+	if !flowdoc.NamePattern.MatchString(req.FlowName) {
+		writeErr(w, http.StatusUnprocessableEntity,
+			fmt.Errorf("flow_name must match %s", flowdoc.NamePattern))
+		return
+	}
+	intent, err := a.st.OpenExecutionIntent(r.Context(), runnerID(r), req.ID, req.FlowName)
+	if errors.Is(err, store.ErrIntentDenied) {
+		// Names and states only; an intent never holds a value.
+		_ = a.st.Audit(r.Context(), actor(r), "execution_intent.denied", req.FlowName, map[string]any{
+			"reason": strings.TrimPrefix(err.Error(), store.ErrIntentDenied.Error()+": "),
+		})
+		writeErrCode(w, http.StatusForbidden, "flow_not_assigned", errIntentDenied)
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, errors.New("opening an execution intent failed"))
+		return
+	}
+	_ = a.st.Audit(r.Context(), actor(r), "execution_intent.open", intent.ID, map[string]any{
+		"flow": intent.FlowName, "version": intent.FlowVersion, "assignment": intent.Assignment,
+	})
+	writeJSON(w, http.StatusCreated, intent)
+}
+
+// issueTaskGrant turns an execution intent into the capability that resolves
+// its secrets (ADR-0055 §3).
+//
+// It takes no flow name. The intent already carries one, chosen by the hub,
+// pinned to a published version — and a request that could name its own flow
+// here would put the vulnerability straight back.
 func (a *api) issueTaskGrant(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		FlowName    string   `json:"flow_name"`
+		ExecutionID string   `json:"execution_id"`
 		SecretNames []string `json:"secret_names"`
 		Connections []string `json:"connection_names"`
 	}
@@ -131,9 +207,9 @@ func (a *api) issueTaskGrant(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	if !flowdoc.NamePattern.MatchString(req.FlowName) {
+	if req.ExecutionID == "" {
 		writeErr(w, http.StatusUnprocessableEntity,
-			fmt.Errorf("flow_name must match %s", flowdoc.NamePattern))
+			errors.New("execution_id is required (ADR-0055 §3)"))
 		return
 	}
 	if len(req.SecretNames) > 100 || len(req.Connections) > 100 {
@@ -142,99 +218,23 @@ func (a *api) issueTaskGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	secrets, connections, err := a.st.FlowGrantScope(r.Context(), req.FlowName)
-	if errors.Is(err, store.ErrNotFound) {
-		// 404, not 403: "this hub holds no flow by that name" is not a
-		// permission question, and an operator running a document the hub has
-		// never seen needs to be told that rather than shown a denial.
-		writeErrCode(w, http.StatusNotFound, "flow_unknown",
-			fmt.Errorf("no stored flow named %q", req.FlowName))
+	grant, err := a.st.IssueGrantForIntent(r.Context(),
+		req.ExecutionID, runnerID(r), req.SecretNames, req.Connections)
+	if errors.Is(err, store.ErrIntentDenied) {
+		_ = a.st.Audit(r.Context(), actor(r), "execution_intent.denied", req.ExecutionID, map[string]any{
+			"reason":  strings.TrimPrefix(err.Error(), store.ErrIntentDenied.Error()+": "),
+			"secrets": req.SecretNames, "connections": req.Connections,
+		})
+		writeErrCode(w, http.StatusForbidden, "task_grant_denied", errGrantDenied)
 		return
 	}
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, errors.New("task grant issue failed"))
-		return
-	}
-	if extra := notReferenced(req.SecretNames, secrets); len(extra) > 0 {
-		a.auditGrantRefusal(r, req.FlowName, "secret", extra)
-		writeErrCode(w, http.StatusForbidden, "reference_not_in_flow",
-			fmt.Errorf("no stored version of flow %q references secret(s): %s",
-				req.FlowName, strings.Join(extra, ", ")))
-		return
-	}
-	if extra := notReferenced(req.Connections, connections); len(extra) > 0 {
-		a.auditGrantRefusal(r, req.FlowName, "connection", extra)
-		writeErrCode(w, http.StatusForbidden, "reference_not_in_flow",
-			fmt.Errorf("no stored version of flow %q references connection(s): %s",
-				req.FlowName, strings.Join(extra, ", ")))
-		return
-	}
-
-	// The grant is narrowed to what was ASKED for, not widened to everything
-	// the flow could reach. The request is the runner saying what this
-	// execution needs; the flow is the ceiling, not the floor.
-	//
-	// The ONE addition is the transitive step: the secrets inside the
-	// requested connections. A runner cannot name those until it has the
-	// connections, and making it ask again is the round trip the task-config
-	// route exists to remove (ADR-0035 §3). They are inside the flow's ceiling
-	// by construction — FlowGrantScope walked the same connections above.
-	inner, err := a.st.ConnectionSecretRefs(r.Context(), req.Connections)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, errors.New("task grant issue failed"))
-		return
-	}
-	grant, err := a.st.IssueTaskGrant(r.Context(), store.GrantScope{
-		RunnerID:    runnerID(r),
-		FlowName:    req.FlowName,
-		Secrets:     union(req.SecretNames, inner),
-		Connections: req.Connections,
-	}, nonQueueGrantTTL)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, errors.New("task grant issue failed"))
 		return
 	}
 	_ = a.st.Audit(r.Context(), actor(r), "task_grant.issue", grant.ID, map[string]any{
-		"flow": req.FlowName, "trigger": "direct",
+		"execution": req.ExecutionID, "trigger": "non-queue",
 		"secrets": req.SecretNames, "connections": req.Connections,
 	})
 	writeJSON(w, http.StatusCreated, grant)
-}
-
-func (a *api) auditGrantRefusal(r *http.Request, flow, kind string, names []string) {
-	_ = a.st.Audit(r.Context(), actor(r), "task_grant.denied", flow, map[string]any{
-		"reason": "reference not in any stored version of the flow",
-		"kind":   kind, "names": names,
-	})
-}
-
-// union merges two name lists, dropping duplicates and preserving order.
-func union(a, b []string) []string {
-	seen := make(map[string]bool, len(a)+len(b))
-	out := make([]string, 0, len(a)+len(b))
-	for _, n := range append(append([]string{}, a...), b...) {
-		if !seen[n] {
-			seen[n] = true
-			out = append(out, n)
-		}
-	}
-	return out
-}
-
-// notReferenced returns the requested names the flow does not reference.
-func notReferenced(want, have []string) []string {
-	if len(want) == 0 {
-		return nil
-	}
-	ok := make(map[string]bool, len(have))
-	for _, n := range have {
-		ok[n] = true
-	}
-	var extra []string
-	for _, n := range want {
-		if !ok[n] {
-			extra = append(extra, n)
-		}
-	}
-	return extra
 }

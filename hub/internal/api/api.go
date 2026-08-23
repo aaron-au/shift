@@ -289,10 +289,17 @@ func Handler(st *store.Store, opts Options) (http.Handler, error) {
 	// fleet would need a human in the loop every day (ADR-0044).
 	mux.Handle("POST /api/v1/runners/certificate", a.runner(a.renewCertificate))
 	mux.Handle("POST /api/v1/lease", a.runner(a.lease))
-	// The non-queue capability (ADR-0055 §3): webhook, direct and synchronous
-	// executions have no lease to carry a grant, so they ask for one against a
-	// flow document the hub already holds. Every queued task's grant comes
-	// from /lease instead, issued in the claim transaction.
+	// The non-queue capability, in two steps (ADR-0055 §3). Webhook, gateway,
+	// direct and synchronous executions have no lease to carry a grant, so the
+	// runner DECLARES the execution and the hub decides whether to authorize
+	// it — against an enabled webhook or a matching gateway route, on a
+	// PUBLISHED version it names itself. The grant is then computed from that
+	// one pinned version and nothing else. Neither route accepts a flow name
+	// as an authorization input; that was the 2026-08-23 finding.
+	//
+	// Every queued task's grant comes from /lease instead, issued inside the
+	// claim transaction, where the lease is already the assignment.
+	mux.Handle("POST /api/v1/executions/intent", a.runner(a.openExecutionIntent))
 	mux.Handle("POST /api/v1/task-grants", a.runner(a.issueTaskGrant))
 	mux.Handle("POST /api/v1/tasks/{id}/heartbeat", a.runner(a.heartbeat))
 	mux.Handle("POST /api/v1/tasks/{id}/complete", a.runner(a.complete))

@@ -289,11 +289,11 @@ func TestSecretEndpoints(t *testing.T) {
 	if code != 422 || !strings.Contains(body, "nope") {
 		t.Fatalf("deploy with missing ref = %d %s", code, body)
 	}
-	// Existing ref deploys fine.
+	// Existing ref deploys fine. Publish and expose it too: a non-queue grant
+	// now needs an execution intent, and the hub only authorizes one for a
+	// published flow it currently hands to runners (ADR-0055 §3).
 	doc = strings.ReplaceAll(doc, "nope", "api_key")
-	if code := call(t, "PUT", srv.URL+"/api/v1/flows/f", adminToken, doc, nil); code != 201 {
-		t.Fatalf("deploy with valid ref = %d", code)
-	}
+	deployPublishExpose(t, srv, "f", doc)
 
 	// Runner resolve: needs runner realm; admin token gets 401.
 	if code := call(t, "POST", srv.URL+"/api/v1/secrets/resolve", adminToken,

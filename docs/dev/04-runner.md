@@ -104,17 +104,35 @@ internal/connstore     M4b (ADR-0011): fetch signed connector artifacts from the
   - **Runner-direct paths** (webhook, `/api/flows/execute`,
     `/api/flows/run`, gateway ingress) hold no lease, so they pass the
     **zero** `bind.Grant{}` and their `Fetch` — wired in `cmd/runnerd` —
-    calls `POST /api/v1/task-grants` with the document's flow name first.
-    The hub issues one only for references that appear in a flow document
-    it already holds under that name (any stored version, draft included).
+    declares the execution first. It mints an invocation id, calls `POST
+    /api/v1/executions/intent {id, flow_name}`, and spends the returned
+    intent on `POST /api/v1/task-grants {execution_id, …}`.
 
-  The consequence is deliberate and is a lost capability: a document POSTed
-  straight at this runner that references a secret **no stored version of
-  that flow references** now fails with an error naming the reference.
-  Secret authority belongs to the hub, which owns the secrets; taking the
-  runner's word for it would make the runner's control API a
-  secret-exfiltration API. A standalone runner with no hub behaves exactly
-  as before — `ErrNoResolver`, because there is nothing to resolve against.
+  The runner does not choose which flow it may run, and does not choose
+  which version. Both used to be its word: the grant endpoint took a
+  runner-supplied flow name and authorized it against the union of every
+  stored version, drafts included. An adversarial review on 2026-08-23
+  showed what that meant — a stolen runner credential minted capabilities
+  for any flow in the tenant, and anyone with `flows:write` could put a
+  reference in an unpublished draft and reach every runner's secrets
+  through it.
+
+  Now the hub answers from what it knows: is there a published version, and
+  does this hub currently hand that flow to *this* runner (an enabled
+  webhook, or a gateway route whose selector the runner's hub-asserted
+  labels satisfy). It pins that version into a one-time, two-minute,
+  runner-bound intent, and the grant comes from that one document.
+
+  Two consequences worth stating plainly. **Two round trips instead of
+  one**, but only for documents that reference a secret or a connection —
+  `bind.Apply` still returns early and calls nothing when there are
+  neither, so the gateway accept path is untouched. And **a lost
+  capability**: a document POSTed straight at this runner resolves secrets
+  only if its flow name matches a published, exposed flow, and it gets that
+  published version's scope rather than its own. Running an unpublished
+  draft with live secrets goes through the queue now, where the lease is
+  the assignment. A standalone runner with no hub behaves exactly as
+  before — `ErrNoResolver`, because there is nothing to resolve against.
 
   Every request carries `X-Shift-Task-Grant: <id>.<token>`
   (`Client.doWithGrant`, deliberately a separate method from `do` so a

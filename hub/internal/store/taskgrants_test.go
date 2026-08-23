@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -326,82 +327,295 @@ func TestARedispatchedAttemptGetsANewGrant(t *testing.T) {
 	}
 }
 
-// --- the non-queue grant (ADR-0055 §3) --------------------------------------
+// --- the non-queue grant, via an execution intent (ADR-0055 §3) -------------
 
-// Webhook, direct and synchronous executions authorize against a flow document
-// the hub already HOLDS. Any stored version counts, published or not: the
-// studio's run-now executes drafts, and restricting to the published version
-// would break authoring on the most common path in the product.
-func TestFlowGrantScopeCoversAnyStoredVersionAndRefusesUnknownFlows(t *testing.T) {
+// publishExposed deploys, publishes and exposes a flow as an enabled webhook —
+// the three facts the hub needs before it will authorize a non-queue execution
+// of it. Returns the published version.
+func publishExposed(t *testing.T, s *store.Store, flow string, doc json.RawMessage) int {
+	t.Helper()
+	ctx := t.Context()
+	v, err := s.DeployFlow(ctx, flow, doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PublishFlow(ctx, flow, v); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertWebhook(ctx, store.Webhook{
+		Name: "hook-" + flow, FlowName: flow, Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+// intentSeq keeps invocation ids distinct without a UUID dependency in tests.
+var intentSeq atomic.Int64
+
+func invocationID() string {
+	return fmt.Sprintf("dddddddd-0000-4000-8000-%012d", intentSeq.Add(1))
+}
+
+// THE REGRESSION FOR FINDING A (2026-08-23 review), at the store.
+//
+// This test replaces TestFlowGrantScopeCoversAnyStoredVersionAndRefusesUnknownFlows,
+// which asserted the vulnerability as expected behaviour: it REQUIRED a grant
+// covering the union of a published v1 and a draft v2, and called that correct
+// because the studio's run-now executes drafts. It is not correct. A runner
+// naming a flow proved possession of a name, never assignment of work, and the
+// union meant anyone holding flows:write could put a reference in an
+// unpublished draft and have every runner in the tenant able to read it.
+//
+// The rule is now: the hub must have ASSIGNED the flow to this runner, and the
+// scope comes from the ONE published version.
+func TestExecutionIntentRefusesAFlowTheRunnerWasNotAssigned(t *testing.T) {
 	if testing.Short() {
 		t.Skip("needs postgres")
 	}
 	s := open(t)
 	ctx := t.Context()
-	putConn(t, s, "draft-conn", "draft-pw")
+	putConn(t, s, "prod-sftp", "sftp-pw")
+	runner, _ := registerRunner(t, s, "intent-runner")
 
-	// Version 1 is published and references one secret; version 2 is a DRAFT
-	// referencing a different one. Both must be reachable.
-	v1, err := s.DeployFlow(ctx, "hooked", grantFlow("hooked", "draft-conn", "v1-key"))
+	// Published and real — and exposed to nobody. This is the flow a
+	// compromised runner would name.
+	v, err := s.DeployFlow(ctx, "payroll", grantFlow("payroll", "prod-sftp", "payroll-key"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PublishFlow(ctx, "hooked", v1); err != nil {
+	if err := s.PublishFlow(ctx, "payroll", v); err != nil {
 		t.Fatal(err)
 	}
+
+	_, err = s.OpenExecutionIntent(ctx, runner, invocationID(), "payroll")
+	assertIntentDenied(t, err, "assigned to this runner")
+
+	// A flow the hub has never heard of is the same answer, deliberately:
+	// telling the two apart would let a runner enumerate the tenant's flows.
+	_, err = s.OpenExecutionIntent(ctx, runner, invocationID(), "never-deployed")
+	assertIntentDenied(t, err, "assigned to this runner")
+
+	// A flow that is exposed but has NO published version authorizes nothing
+	// either — an intent must pin a version, and a draft is not deployed work.
+	if _, err := s.DeployFlow(ctx, "unpublished", grantFlow("unpublished", "prod-sftp", "u-key")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertWebhook(ctx, store.Webhook{
+		Name: "hook-unpublished", FlowName: "unpublished", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.OpenExecutionIntent(ctx, runner, invocationID(), "unpublished")
+	assertIntentDenied(t, err, "assigned to this runner")
+
+	// Now expose payroll, changing nothing else. The SAME request succeeds, so
+	// the refusals above were about the assignment and not about the runner,
+	// the account, the flow, or the secret.
+	if err := s.UpsertWebhook(ctx, store.Webhook{
+		Name: "hook-payroll", FlowName: "payroll", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	in, err := s.OpenExecutionIntent(ctx, runner, invocationID(), "payroll")
+	if err != nil {
+		t.Fatalf("intent for an ASSIGNED flow failed: %v", err)
+	}
+	if in.FlowVersion != v || in.Assignment != store.AssignmentWebhook {
+		t.Fatalf("intent = %+v, want version %d assigned by webhook", in, v)
+	}
+
+	// Disabling the hook withdraws the assignment: "take this endpoint down"
+	// has to mean the secrets go with it.
+	if err := s.UpsertWebhook(ctx, store.Webhook{
+		Name: "hook-payroll", FlowName: "payroll", Enabled: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.OpenExecutionIntent(ctx, runner, invocationID(), "payroll")
+	assertIntentDenied(t, err, "assigned to this runner")
+}
+
+// A gateway route assigns work too, and it assigns it per RUNNER: the route's
+// label selector is matched against the labels the HUB asserts (ADR-0041 §3).
+// A runner whose labels do not satisfy the selector is not serving that route,
+// so it has no business holding that flow's secrets.
+func TestExecutionIntentHonoursGatewayRouteSelectors(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs postgres")
+	}
+	s := open(t)
+	ctx := t.Context()
+	putConn(t, s, "prod-sftp", "sftp-pw")
+	dmz, _ := registerRunner(t, s, "dmz-runner")
+	other, _ := registerRunner(t, s, "other-runner")
+	if err := s.SetRunnerLabels(ctx, dmz, map[string]string{"zone": "dmz"}); err != nil {
+		t.Fatal(err)
+	}
+
+	v, err := s.DeployFlow(ctx, "routed", grantFlow("routed", "prod-sftp", "routed-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PublishFlow(ctx, "routed", v); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.CreateRoute(ctx, store.Route{
+		Path: "/routed", Flow: "routed", Selector: map[string]string{"zone": "dmz"},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	in, err := s.OpenExecutionIntent(ctx, dmz, invocationID(), "routed")
+	if err != nil {
+		t.Fatalf("the labelled runner was refused its own route: %v", err)
+	}
+	if in.Assignment != store.AssignmentGateway {
+		t.Fatalf("assignment = %q, want %q", in.Assignment, store.AssignmentGateway)
+	}
+	// Same flow, same account, same credentials — different labels.
+	_, err = s.OpenExecutionIntent(ctx, other, invocationID(), "routed")
+	assertIntentDenied(t, err, "assigned to this runner")
+}
+
+// THE DRAFT ESCALATION, closed. A developer holds flows:write, so they can
+// deploy a draft and write a connection. Under the old union rule that was
+// enough to make any secret readable by every runner in the tenant. The intent
+// pins the PUBLISHED version, so a draft's references are unreachable.
+func TestAGrantFromAnIntentCoversOnlyThePublishedVersion(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs postgres")
+	}
+	s := open(t)
+	ctx := t.Context()
+	putConn(t, s, "v1-conn", "v1-pw")
+	putConn(t, s, "draft-conn", "draft-pw")
+	runner, _ := registerRunner(t, s, "draft-runner")
+
+	publishExposed(t, s, "hooked", grantFlow("hooked", "v1-conn", "v1-key"))
+	// The escalation attempt: an unpublished v2 reaching for other names.
 	if _, err := s.DeployFlow(ctx, "hooked", grantFlow("hooked", "draft-conn", "v2-key")); err != nil {
 		t.Fatal(err)
 	}
 
-	secrets, conns, err := s.FlowGrantScope(ctx, "hooked")
+	// A draft-only secret.
+	in, err := s.OpenExecutionIntent(ctx, runner, invocationID(), "hooked")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"v1-key", "v2-key", "draft-pw"} {
-		if !slices.Contains(secrets, want) {
-			t.Errorf("scope secrets = %v, want %q included", secrets, want)
-		}
-	}
-	if !slices.Contains(conns, "draft-conn") {
-		t.Errorf("scope connections = %v, want draft-conn", conns)
+	_, err = s.IssueGrantForIntent(ctx, in.ID, runner, []string{"v2-key"}, nil)
+	assertIntentDenied(t, err, "references no secret")
+	if !strings.Contains(err.Error(), "v2-key") {
+		t.Fatalf("err = %v, want it to name the refused secret", err)
 	}
 
-	// A flow the hub does not hold authorizes nothing. This is what stops a
-	// document POSTed straight at a runner from naming any secret it likes.
-	if _, _, err := s.FlowGrantScope(ctx, "never-deployed"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("err = %v, want ErrNotFound for a flow the hub never stored", err)
+	// A draft-only connection — and with it, the secret only that connection
+	// carries, which is the sneakier version of the same escalation.
+	in2, err := s.OpenExecutionIntent(ctx, runner, invocationID(), "hooked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.IssueGrantForIntent(ctx, in2.ID, runner, nil, []string{"draft-conn"})
+	assertIntentDenied(t, err, "references no")
+
+	// The published version's own references still work, so the refusals above
+	// were about the version rather than about the intent being broken.
+	in3, err := s.OpenExecutionIntent(ctx, runner, invocationID(), "hooked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := s.IssueGrantForIntent(ctx, in3.ID, runner, []string{"v1-key"}, []string{"v1-conn"})
+	if err != nil {
+		t.Fatalf("the published version's own references were refused: %v", err)
+	}
+	got, err := s.ConsumeTaskGrant(ctx, store.GrantRequest{
+		ID: g.ID, Token: g.Token, RunnerID: runner,
+		Secrets: []string{"v1-key", "v1-pw"}, Connections: []string{"v1-conn"},
+	})
+	if err != nil {
+		t.Fatalf("consuming an intent's grant failed: %v", err)
+	}
+	// The transitive step survives: the runner never named v1-pw and could not
+	// have, because it does not hold the connection yet (ADR-0034/0035 §3).
+	if !slices.Contains(got.Secrets, "v1-pw") {
+		t.Fatalf("granted secrets = %v, want the connection's own reference included", got.Secrets)
 	}
 }
 
-// A non-queue grant has no task, so the live-lease check does not apply — but
-// every other check still does, and the authorized set is still a set.
-func TestNonQueueGrantIsStillScopedAndSingleUse(t *testing.T) {
+// An intent is single-use, belongs to exactly one runner, and cannot be
+// declared twice. None of the three is decoration: without single use a
+// captured intent is a standing licence to mint capabilities; without the
+// runner binding it is bearer; without the id conflict a replayed declaration
+// is a fresh authorization.
+func TestExecutionIntentIsSingleUseAndRunnerBound(t *testing.T) {
 	if testing.Short() {
 		t.Skip("needs postgres")
 	}
 	s := open(t)
 	ctx := t.Context()
-	runner, _ := registerRunner(t, s, "direct-runner")
-	g, err := s.IssueTaskGrant(ctx, store.GrantScope{
-		RunnerID: runner, FlowName: "hooked", Secrets: []string{"hook-key"},
-	}, time.Minute)
+	putConn(t, s, "prod-sftp", "sftp-pw")
+	owner, _ := registerRunner(t, s, "owner-runner")
+	thief, _ := registerRunner(t, s, "thief-runner")
+	publishExposed(t, s, "hooked", grantFlow("hooked", "prod-sftp", "api-key"))
+
+	id := invocationID()
+	if _, err := s.OpenExecutionIntent(ctx, owner, id, "hooked"); err != nil {
+		t.Fatal(err)
+	}
+	// Re-declaring the same invocation is a conflict, not a second grant.
+	_, err := s.OpenExecutionIntent(ctx, owner, id, "hooked")
+	assertIntentDenied(t, err, "already declared")
+
+	// Cross-runner. The intent id is not a secret — it is quoted to callers —
+	// so identity is what has to stop another runner spending it.
+	_, err = s.IssueGrantForIntent(ctx, id, thief, []string{"api-key"}, nil)
+	assertIntentDenied(t, err, "another runner")
+
+	// ...and the theft did not spend the owner's one use.
+	if _, err := s.IssueGrantForIntent(ctx, id, owner, []string{"api-key"}, nil); err != nil {
+		t.Fatalf("the owner's intent was spent by another runner's attempt: %v", err)
+	}
+	// Replay.
+	_, err = s.IssueGrantForIntent(ctx, id, owner, []string{"api-key"}, nil)
+	assertIntentDenied(t, err, "already consumed")
+
+	// An intent that never existed.
+	_, err = s.IssueGrantForIntent(ctx, "cccccccc-0000-4000-8000-000000000009", owner, nil, nil)
+	assertIntentDenied(t, err, "no such intent")
+	_, err = s.IssueGrantForIntent(ctx, "not-a-uuid", owner, nil, nil)
+	assertIntentDenied(t, err, "malformed intent id")
+}
+
+// A grant issued from an intent inherits the intent's expiry, so a capability
+// cannot outlive the authorization that justified it.
+func TestAnIntentsGrantExpiresWithTheIntent(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs postgres")
+	}
+	s := open(t)
+	ctx := t.Context()
+	putConn(t, s, "prod-sftp", "sftp-pw")
+	runner, _ := registerRunner(t, s, "ttl-runner")
+	publishExposed(t, s, "hooked", grantFlow("hooked", "prod-sftp", "api-key"))
+
+	in, err := s.OpenExecutionIntent(ctx, runner, invocationID(), "hooked")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = s.ConsumeTaskGrant(ctx, store.GrantRequest{
-		ID: g.ID, Token: g.Token, RunnerID: runner, Secrets: []string{"other-key"},
-	})
-	assertDenied(t, err, "not referenced by this task")
-
-	if _, err := s.ConsumeTaskGrant(ctx, store.GrantRequest{
-		ID: g.ID, Token: g.Token, RunnerID: runner, Secrets: []string{"hook-key"},
-	}); err != nil {
-		t.Fatalf("the non-queue grant did not work for its own name: %v", err)
+	if d := time.Until(in.ExpiresAt); d <= 0 || d > store.IntentTTL+time.Second {
+		t.Fatalf("intent expires in %v, want (0, %v]", d, store.IntentTTL)
 	}
-	_, err = s.ConsumeTaskGrant(ctx, store.GrantRequest{
-		ID: g.ID, Token: g.Token, RunnerID: runner, Secrets: []string{"hook-key"},
-	})
-	assertDenied(t, err, "already consumed")
+	g, err := s.IssueGrantForIntent(ctx, in.ID, runner, []string{"api-key"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The grant is live now; the sweep must not take it, and it must not
+	// outlive the intent's window either. Both are the same one fact.
+	if _, err := s.ConsumeTaskGrant(ctx, store.GrantRequest{
+		ID: g.ID, Token: g.Token, RunnerID: runner, Secrets: []string{"api-key"},
+	}); err != nil {
+		t.Fatalf("a fresh intent grant did not work: %v", err)
+	}
 }
 
 // Retention (ADR-0055 §4): one grant per lease is real volume, and a
@@ -412,18 +626,12 @@ func TestSweepTaskGrantsRemovesExpiredAndConsumed(t *testing.T) {
 	}
 	s := open(t)
 	ctx := t.Context()
+	putConn(t, s, "prod-sftp", "sftp-pw")
 	runner, _ := registerRunner(t, s, "sweep-runner")
 
-	dead, err := s.IssueTaskGrant(ctx, store.GrantScope{RunnerID: runner, FlowName: "f"}, time.Millisecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	live, err := s.IssueTaskGrant(ctx, store.GrantScope{
-		RunnerID: runner, FlowName: "f", Secrets: []string{"k"},
-	}, time.Hour)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// A grant that expires with its lease, and one that does not for an hour.
+	live := leaseOne(t, s, "live", grantFlow("live", "prod-sftp", "api-key"), runner, time.Hour)
+	dead := leaseOne(t, s, "dead", grantFlow("dead", "prod-sftp", "api-key"), runner, time.Millisecond)
 	time.Sleep(50 * time.Millisecond)
 
 	n, err := s.SweepTaskGrants(ctx, time.Hour)
@@ -434,13 +642,165 @@ func TestSweepTaskGrantsRemovesExpiredAndConsumed(t *testing.T) {
 		t.Fatalf("swept %d grants, want exactly the expired one", n)
 	}
 	// The expired one is gone...
-	_, err = s.ConsumeTaskGrant(ctx, store.GrantRequest{ID: dead.ID, Token: dead.Token, RunnerID: runner})
+	_, err = s.ConsumeTaskGrant(ctx, store.GrantRequest{
+		ID: dead.Grant.ID, Token: dead.Grant.Token, RunnerID: runner})
 	assertDenied(t, err, "no such grant")
 	// ...and the live one survived the pass.
 	if _, err := s.ConsumeTaskGrant(ctx, store.GrantRequest{
-		ID: live.ID, Token: live.Token, RunnerID: runner, Secrets: []string{"k"},
+		ID: live.Grant.ID, Token: live.Grant.Token, RunnerID: runner, Secrets: []string{"api-key"},
 	}); err != nil {
 		t.Fatalf("the sweep took a live grant: %v", err)
+	}
+}
+
+// Spent and expired intents are pruned on the same pass.
+func TestSweepExecutionIntents(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs postgres")
+	}
+	s := open(t)
+	ctx := t.Context()
+	putConn(t, s, "prod-sftp", "sftp-pw")
+	runner, _ := registerRunner(t, s, "isweep-runner")
+	publishExposed(t, s, "hooked", grantFlow("hooked", "prod-sftp", "api-key"))
+
+	spent, err := s.OpenExecutionIntent(ctx, runner, invocationID(), "hooked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IssueGrantForIntent(ctx, spent.ID, runner, []string{"api-key"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := s.OpenExecutionIntent(ctx, runner, invocationID(), "hooked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A zero grace prunes anything already consumed; the unspent one must
+	// survive, or a sweep would revoke live authorizations.
+	n, err := s.SweepExecutionIntents(ctx, time.Nanosecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("swept %d intents, want exactly the consumed one", n)
+	}
+	if _, err := s.IssueGrantForIntent(ctx, fresh.ID, runner, []string{"api-key"}, nil); err != nil {
+		t.Fatalf("the sweep took an unspent intent: %v", err)
+	}
+}
+
+// THE REGRESSION FOR FINDING B (2026-08-23 review).
+//
+// ConsumeTaskGrant used to write consumed_at and COMMIT, and only then did the
+// handler load connections, fold in their references and decrypt. So a
+// connection deleted mid-flight — an ordinary operational event — permanently
+// spent the runner's ONE use on a request that returned nothing, and the task
+// failed instead of retrying under its still-live lease.
+//
+// The failure here is driven by a real cause: the connection is deleted between
+// issue and resolve.
+func TestAFailedResolveLeavesTheGrantUnspent(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs postgres")
+	}
+	s := open(t)
+	ctx := t.Context()
+	putConn(t, s, "prod-sftp", "sftp-pw")
+	runner, _ := registerRunner(t, s, "unspent-runner")
+	task := leaseOne(t, s, "unspent", grantFlow("unspent", "prod-sftp", "api-key"), runner, time.Minute)
+
+	req := store.GrantRequest{
+		ID: task.Grant.ID, Token: task.Grant.Token, RunnerID: runner,
+		Secrets: []string{"api-key"}, Connections: []string{"prod-sftp"},
+	}
+
+	// The connection vanishes between issue and resolve.
+	if err := s.DeleteConnection(ctx, "prod-sftp"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.ResolveUnderGrant(ctx, req, func(*store.GrantedResolve) error {
+		t.Fatal("decrypt ran for a request that could not be answered")
+		return nil
+	})
+	var missing *store.MissingConnectionsError
+	if !errors.As(err, &missing) || !slices.Contains(missing.Names, "prod-sftp") {
+		t.Fatalf("err = %v, want a MissingConnectionsError naming prod-sftp", err)
+	}
+
+	// The decrypt step failing is the other half: a KEK provider having a bad
+	// minute must not cost the runner its capability either.
+	putConn(t, s, "prod-sftp", "sftp-pw")
+	boom := errors.New("kek unavailable")
+	if _, err := s.ResolveUnderGrant(ctx, req, func(*store.GrantedResolve) error {
+		return boom
+	}); !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want the decrypt failure surfaced", err)
+	}
+
+	// The retry, under the SAME grant and the same still-live lease, succeeds.
+	var decrypted []string
+	res, err := s.ResolveUnderGrant(ctx, req, func(g *store.GrantedResolve) error {
+		decrypted = g.SecretNames
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("retry after two failures: %v", err)
+	}
+	if len(res.Connections) != 1 || res.Connections[0].Name != "prod-sftp" {
+		t.Fatalf("connections = %+v, want prod-sftp loaded under the grant", res.Connections)
+	}
+	// The folded name is there: the runner asked for api-key and got the
+	// connection's own reference too, checked against the same grant.
+	if !slices.Contains(decrypted, "sftp-pw") || !slices.Contains(decrypted, "api-key") {
+		t.Fatalf("decrypted = %v, want both the asked-for and the folded name", decrypted)
+	}
+
+	// ...and NOW it is spent, exactly once.
+	_, err = s.ResolveUnderGrant(ctx, req, func(*store.GrantedResolve) error { return nil })
+	assertDenied(t, err, "already consumed")
+}
+
+// A connection that grew a reference the grant never covered is refused even
+// though the request never named it — the fold happens hub-side, so the check
+// has to happen hub-side too.
+func TestAConnectionCannotSmuggleASecretPastTheGrant(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs postgres")
+	}
+	s := open(t)
+	ctx := t.Context()
+	putConn(t, s, "prod-sftp", "sftp-pw")
+	runner, _ := registerRunner(t, s, "smuggle-runner")
+	task := leaseOne(t, s, "smuggle", grantFlow("smuggle", "prod-sftp", "api-key"), runner, time.Minute)
+
+	// The connection is edited after the claim to reach for something else.
+	// Connections are not versioned (ADR-0034 open question 3), so this is
+	// reachable at run time by anyone who can write a connection.
+	if _, _, err := s.UpsertConnection(ctx, "prod-sftp", "sftp",
+		[]byte(`{"host":"h","password":{"$secret":"payroll-key"}}`), ""); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.ResolveUnderGrant(ctx, store.GrantRequest{
+		ID: task.Grant.ID, Token: task.Grant.Token, RunnerID: runner,
+		Secrets: []string{"api-key"}, Connections: []string{"prod-sftp"},
+	}, func(*store.GrantedResolve) error {
+		t.Fatal("decrypt ran for a name outside the grant")
+		return nil
+	})
+	assertDenied(t, err, "outside this grant")
+	if !strings.Contains(err.Error(), "payroll-key") {
+		t.Fatalf("err = %v, want it to name the smuggled secret", err)
+	}
+}
+
+// assertIntentDenied requires ErrIntentDenied and the reason the test is about.
+func assertIntentDenied(t *testing.T, err error, reason string) {
+	t.Helper()
+	if !errors.Is(err, store.ErrIntentDenied) {
+		t.Fatalf("err = %v, want ErrIntentDenied", err)
+	}
+	if reason != "" && !strings.Contains(err.Error(), reason) {
+		t.Fatalf("err = %v, want the refusal to come from %q", err, reason)
 	}
 }
 

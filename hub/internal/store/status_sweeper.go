@@ -43,6 +43,13 @@ func (s *Store) SweepStatus(ctx context.Context, interval, grace time.Duration, 
 			// concurrently is wasted work rather than a correctness problem. A
 			// second ticker would be a second thing to configure and forget.
 			grants, gerr := s.SweepTaskGrants(pass, grace)
+			// Execution intents (ADR-0055 §3) prune here too. They are dead on
+			// a timestamp like the other two, and there is one per non-queue
+			// execution that needs secrets — real volume. The grace is what
+			// keeps a spent intent readable for a while after the fact: the
+			// first question asked about a suspected runner is "what did it
+			// claim to be executing", and a row already deleted cannot say.
+			intents, ierr := s.SweepExecutionIntents(pass, grace)
 			cancel()
 			switch {
 			case err != nil:
@@ -60,6 +67,13 @@ func (s *Store) SweepStatus(ctx context.Context, interval, grace time.Duration, 
 					"event", "hub.grant_sweep.failed", "error", gerr)
 			case grants > 0:
 				log.Info("task grants swept", "event", "hub.grant_sweep.done", "rows", grants)
+			}
+			switch {
+			case ierr != nil:
+				log.Warn("execution intent sweep failed",
+					"event", "hub.intent_sweep.failed", "error", ierr)
+			case intents > 0:
+				log.Info("execution intents swept", "event", "hub.intent_sweep.done", "rows", intents)
 			}
 		}
 	}

@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
@@ -313,20 +314,32 @@ func main() {
 	// the connector a reference object (ADR-0010, ADR-0035).
 	//
 	// These paths never enter the hub queue (ADR-0016), so they hold no lease
-	// and arrive with no grant. They ask the hub for one against the flow NAME
-	// on the document (ADR-0055 §3), and the hub issues it only for references
-	// that appear in a flow document it already holds under that name — so a
-	// document POSTed straight at this runner cannot name a secret no stored
-	// version of that flow references. Without that, the runner's own control
-	// API would be a secret-exfiltration API.
+	// and arrive with no grant. The runner DECLARES the execution to the hub
+	// and the hub decides whether to authorize it (ADR-0055 §3): a published
+	// version must exist, and the hub must currently expose that flow to this
+	// runner — an enabled webhook, or a gateway route whose selector this
+	// runner's hub-asserted labels satisfy. The grant that follows is computed
+	// from that one pinned version.
+	//
+	// The runner does not get to say which flow it is allowed to run, and it
+	// does not get to say which version. Both used to be its word, and a
+	// stolen runner credential could therefore mint capabilities for any flow
+	// in the tenant — including references a developer had only ever put in an
+	// unpublished draft.
 	var taskFetch bind.Fetch
 	if client != nil {
 		taskFetch = bind.FetchFrom(
 			func(ctx context.Context, g bind.Grant, flowName string, conns, secrets []string) (map[string]hubclient.Connection, map[string]string, error) {
 				grant := hubclient.TaskGrant(g)
 				if grant.ID == "" {
-					var err error
-					if grant, err = client.RequestTaskGrant(ctx, flowName, conns, secrets); err != nil {
+					// One invocation, one intent. The id is minted here rather
+					// than reused across calls so that a second execution of
+					// the same flow cannot spend the first one's authorization.
+					intent, err := client.OpenExecutionIntent(ctx, newInvocationID(), flowName)
+					if err != nil {
+						return nil, nil, err
+					}
+					if grant, err = client.RequestTaskGrant(ctx, intent, conns, secrets); err != nil {
 						return nil, nil, err
 					}
 				}
@@ -415,8 +428,9 @@ func main() {
 			},
 			Bind: func(ctx context.Context, doc *flowdoc.Document) (*flowdoc.Document, []string, error) {
 				// Gateway ingress is a push trigger like a webhook: no lease,
-				// so no grant to pass, and the binder's fetch asks the hub for
-				// one against the flow name (ADR-0055 §3).
+				// so no grant to pass, and the binder's fetch declares the
+				// execution to the hub instead (ADR-0055 §3). The route that
+				// delivered this request is the assignment the hub checks.
 				return binder.Apply(ctx, bind.Grant{}, doc)
 			},
 			// Caller-facing async status (ADR-0042 §3). Present only with a
@@ -563,6 +577,26 @@ func hashToken(tok string) string {
 	}
 	sum := sha256.Sum256([]byte(tok))
 	return hex.EncodeToString(sum[:])
+}
+
+// newInvocationID mints the id one non-queue execution declares to the hub
+// (ADR-0055 §3). Random rather than a sequence the hub owns, for the same
+// reason the accept path's task id is (ADR-0042 §3a): a runner must be able to
+// name an execution without coordinating first.
+//
+// A failure here is fatal to the execution rather than silently reusable: an
+// id that repeated would collide with a previously declared invocation and be
+// refused, which is the correct outcome but a confusing way to say "your
+// entropy source is broken". The empty string the hub rejects with 422 says it
+// plainly instead.
+func newInvocationID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return ""
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant 10
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // gatewayOnDone adapts the hub reporter to the gateway intake's completion

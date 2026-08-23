@@ -154,9 +154,11 @@ func Handler(svc *service.Service, o Options) http.Handler {
 		// a value belongs (ADR-0010).
 		//
 		// The zero Grant is the whole point on this path (ADR-0055 §3): there
-		// is no lease, so there is no capability to pass, and the binder's
-		// fetch obtains one from the hub against this document's flow name.
-		// The runner cannot authorize itself — the hub owns the secrets.
+		// is no lease, so there is no capability to pass. The binder's fetch
+		// declares the execution to the hub and takes whatever the hub is
+		// willing to authorize for this runner — a published, currently
+		// exposed version of that flow, or nothing. The runner cannot
+		// authorize itself; the hub owns the secrets.
 		doc, opts.SecretValues, err = binder.Apply(r.Context(), bind.Grant{}, doc)
 		if err != nil {
 			writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("secret resolution: %w", err))
@@ -184,7 +186,8 @@ func Handler(svc *service.Service, o Options) http.Handler {
 			return
 		}
 		// Zero Grant: no lease on the synchronous path either, so the binder's
-		// fetch asks the hub for one against the flow name (ADR-0055 §3).
+		// fetch declares the execution and spends the intent the hub issues
+		// for it (ADR-0055 §3).
 		doc, secretValues, err := binder.Apply(r.Context(), bind.Grant{}, doc)
 		if err != nil {
 			writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("secret resolution: %w", err))
@@ -353,9 +356,10 @@ func Handler(svc *service.Service, o Options) http.Handler {
 			}
 		}
 		// Zero Grant: a webhook fires outside the queue, so there is no lease
-		// to carry one and the binder's fetch asks the hub (ADR-0055 §3). The
-		// document came FROM the hub's webhook sync, so its flow name is one
-		// the hub holds and the grant resolves cleanly.
+		// to carry one and the binder's fetch declares the execution instead
+		// (ADR-0055 §3). The document came FROM the hub's webhook sync, so the
+		// hook that delivered it IS the assignment the hub checks, and the
+		// intent resolves cleanly.
 		doc, secretValues, err := binder.Apply(r.Context(), bind.Grant{}, doc)
 		if err != nil {
 			writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("secret resolution: %w", err))

@@ -109,7 +109,7 @@ and routes (ADR-0038/0049), `0018`–`0020` connector pins, compatibility and
 EOL (ADR-0047), `0021`–`0022` the test tier and its usage dimension
 (ADR-0048), `0023` bulk connector upgrades (ADR-0047 §9), `0024`
 `identity_grants` + the five-role vocabulary (ADR-0054), `0025` `task_grants`
-(ADR-0055).
+and `0026` `execution_intents` (ADR-0055).
 
 Also in v2's `users`: the `role` column's default was `admin` until `0024`
 made it `viewer`. That default was the ADR-0054 vulnerability, and it is
@@ -321,6 +321,7 @@ every human/admin **mutating** endpoint calls it. The `actor` comes from
 | gateways | `gateway.create`, `gateway.adopt`, `gateway.rotate-adoption`, `gateway.delete`, `gateway.set-trusted-proxies`, `route.create`, `route.delete`, `route.rotate-token` |
 | authorization | `grant.put`, `grant.delete` |
 | task grants | `task_grant.issue`, `task_grant.consume`, `task_grant.denied` (names only, never values) |
+| execution intents | `execution_intent.open`, `execution_intent.denied` — the open row records the flow, the pinned VERSION, and which exposure justified it, because removing that exposure is the remediation |
 
 The gateway and route actions all go through `gatewayConfigChanged`, which
 audits **and** raises the gateway config generation in one call, so a change
@@ -388,8 +389,19 @@ A **task grant** binds a resolve request to the work that justifies it.
   `runner_id` matches the calling runner (a grant is **not**
   bearer-transferable); the task is *still* `leased` by that runner with
   an unexpired lease; and every requested name is in the granted set.
-  Then it marks the grant consumed. Anything else is one opaque 403 —
-  distinguishing "wrong runner" from "already consumed" is an oracle.
+  Anything else is one opaque 403 — distinguishing "wrong runner" from
+  "already consumed" is an oracle.
+- **Consume last.** `ResolveUnderGrant` verifies, loads the connections,
+  folds in their secret references, re-checks the folded set, decrypts,
+  and *then* consumes. The first cut had this backwards and spent the
+  grant before doing any of the work, so a connection deleted mid-flight
+  or a KEK provider having a bad minute burned the runner's one use on a
+  request that returned nothing. Two transactions, not one: `kek.Provider`
+  may be a remote KMS, and holding a row lock across someone else's
+  network call is how a slow dependency stalls a hub. The first is `READ
+  ONLY` so a write added to it later fails loudly; the second re-runs
+  every check and performs the conditional `UPDATE` that is the real
+  single-use arbiter.
 - The **live-lease** check is what makes this more than a token. A runner
   whose lease expired is already forbidden to report results (ADR-0009
   zombie-result rejection); it is now equally forbidden to decrypt.
@@ -405,16 +417,55 @@ A **task grant** binds a resolve request to the work that justifies it.
 Every issue and every consume writes an audit row (`task_grant.issue`,
 `task_grant.consume`, `task_grant.denied`) carrying **names only**.
 
-**Non-queue executions** (webhook, direct, synchronous — ADR-0016) have no
-lease, so they ask: `POST /api/v1/task-grants {flow_name, secret_names,
-connection_names}` (runner realm). The hub issues one only for references
-appearing in a flow document **it already holds under that name** —
-**any stored version, published or draft**, because the studio's run-now
-and the runner-direct paths deliberately execute drafts and a
-published-only rule would break authoring. A flow the hub has never seen
-is 404; a reference no stored version carries is 403
-`reference_not_in_flow`. This is what stops a document POSTed straight at
-a runner's control API from being a secret-exfiltration request.
+### Execution intents: non-queue work, ADR-0055 §3
+
+**Non-queue executions** (webhook, gateway, direct, synchronous — ADR-0016)
+have no lease. A lease is not just a row: it is the hub picking a task, a
+version and a runner in one transaction, and everything above rests on it.
+So these paths need an equivalent, and until 2026-08-23 they had a bad
+one. `POST /api/v1/task-grants` took a runner-supplied `flow_name` and
+authorized it against the union of **every stored version** under it. That
+proved "some document with this name mentions this reference" and was
+being read as "this runner is executing that document now". A stolen
+runner credential could therefore mint grants for any flow in the tenant,
+and because drafts counted, anyone with `flows:write` could put a
+reference in an unpublished version and hand every runner in the fleet
+authority over it.
+
+The rule now is two steps, both runner realm:
+
+```
+POST /api/v1/executions/intent  {"id": "<invocation id>", "flow_name": …}
+POST /api/v1/task-grants        {"execution_id": …, "secret_names": […], "connection_names": […]}
+```
+
+The hub creates an **execution intent** (`execution_intents`, migration
+0026) only when the flow has a published version *and* the hub currently
+exposes it to this runner — an enabled webhook on it, or a gateway route
+to it whose label selector the runner's hub-asserted `runners.labels`
+satisfy (ADR-0038 §5, ADR-0041 §3). The intent pins that published version
+and the runner it belongs to, expires in two minutes, and is keyed by the
+invocation id, so re-declaring an invocation is a conflict rather than a
+second authorization. Unknown flow, unpublished flow and unexposed flow
+all answer the same 403 `flow_not_assigned`: told apart, they let a
+compromised runner enumerate the tenant's flows.
+
+`IssueGrantForIntent` spends it in one transaction and computes the
+authorized set from **that one version's** document plus the secrets
+inside the connections it uses. Never a union, so a draft-only reference
+is unreachable from this path by anyone. The grant inherits the intent's
+expiry.
+
+There is deliberately **no** exported "issue a grant for this scope" store
+method. Both issue sites first establish an assignment the hub made —
+`Claim` and `IssueGrantForIntent` — so the shape the review found cannot
+be called again by accident.
+
+The lost capability is real: a document POSTed straight at a runner's
+control API resolves secrets only if its flow name matches a published,
+exposed flow, and it gets that version's scope rather than its own.
+Authoring against an unpublished draft with live secrets now goes through
+the queue, where the lease is the assignment.
 
 A stored row rather than a signed capability, deliberately (ADR-0055 §4):
 an HMAC needs no table, but it cannot be revoked, cannot be single-use

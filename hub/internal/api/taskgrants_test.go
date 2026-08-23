@@ -3,17 +3,19 @@ package api_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
 // Task grants at the HTTP edge (ADR-0055). The store tests pin the checks
 // themselves; these pin that the three resolve routes actually ASK, and that
-// the non-queue endpoint authorizes against a document the hub holds rather
-// than against the runner's assertion.
+// the non-queue path authorizes against work the hub ASSIGNED rather than
+// against a flow name the runner chose.
 
 // callGrant is call() plus the ADR-0055 capability header. grant is the raw
 // `<id>.<token>` string; empty sends none, which is the "old runner" case.
@@ -68,13 +70,48 @@ func callGrantRaw(t *testing.T, method, url, token, grant, body string) (string,
 	return string(raw), resp.StatusCode
 }
 
-// directGrant asks the hub for a non-queue grant (ADR-0055 §3) and returns the
-// header value plus the status, so a test can assert a refusal as easily as a
-// grant.
+// openIntent declares a non-queue execution (ADR-0055 §3) and returns the
+// invocation id plus the status, so a test can assert a refusal as easily as an
+// authorization.
+func openIntent(t *testing.T, srv *httptest.Server, runnerSecret, flow string) (string, int) {
+	t.Helper()
+	id := "11111111-2222-4333-8444-" + fmt.Sprintf("%012d", nextInvocation())
+	var in struct {
+		ID      string `json:"id"`
+		Version int    `json:"version"`
+	}
+	code := call(t, "POST", srv.URL+"/api/v1/executions/intent", runnerSecret,
+		`{"id":"`+id+`","flow_name":"`+flow+`"}`, &in)
+	if code != 201 {
+		return "", code
+	}
+	if in.ID != id {
+		t.Fatalf("intent = %+v, want the invocation id echoed", in)
+	}
+	return id, code
+}
+
+var invocationSeq atomic.Int64
+
+func nextInvocation() int64 { return invocationSeq.Add(1) }
+
+// directGrant runs the whole non-queue handshake — declare the execution, then
+// spend the intent — and returns the grant header value plus the status of
+// whichever step refused.
 func directGrant(t *testing.T, srv *httptest.Server, runnerSecret, flow string, connections, secrets []string) (string, int) {
 	t.Helper()
+	id, code := openIntent(t, srv, runnerSecret, flow)
+	if code != 201 {
+		return "", code
+	}
+	return grantForIntent(t, srv, runnerSecret, id, connections, secrets)
+}
+
+// grantForIntent spends an already-open intent.
+func grantForIntent(t *testing.T, srv *httptest.Server, runnerSecret, intentID string, connections, secrets []string) (string, int) {
+	t.Helper()
 	body, err := json.Marshal(map[string]any{
-		"flow_name": flow, "connection_names": connections, "secret_names": secrets,
+		"execution_id": intentID, "connection_names": connections, "secret_names": secrets,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -90,14 +127,45 @@ func directGrant(t *testing.T, srv *httptest.Server, runnerSecret, flow string, 
 	return g.ID + "." + g.Token, code
 }
 
-// deployDraft stores a flow version WITHOUT publishing it. The draft is the
-// interesting case: ADR-0055 §3 authorizes against any stored version because
-// the studio's run-now executes drafts.
+// deployDraft stores a flow version WITHOUT publishing it. A draft is now
+// unreachable from the non-queue path entirely (ADR-0055 §3 revised) — which
+// is what several tests below are about.
 func deployDraft(t *testing.T, srv *httptest.Server, name, doc string) {
 	t.Helper()
 	if code := call(t, "PUT", srv.URL+"/api/v1/flows/"+name, adminToken, doc, nil); code != 201 {
 		t.Fatalf("deploy %s = %d, want 201", name, code)
 	}
+}
+
+// deployPublishExpose is the full setup a non-queue execution needs: a stored
+// flow, a PUBLISHED version of it, and an enabled webhook that makes the hub
+// hand it to runners. Any one of the three missing means no intent.
+func deployPublishExpose(t *testing.T, srv *httptest.Server, name, doc string) int {
+	t.Helper()
+	version := publishFlowDoc(t, srv, name, doc)
+	if code := call(t, "PUT", srv.URL+"/api/v1/webhooks/hook-"+name, adminToken,
+		`{"flow_name":"`+name+`"}`, nil); code != 200 {
+		t.Fatalf("expose %s = %d, want 200", name, code)
+	}
+	return version
+}
+
+// deployPublish stores and publishes, without exposing. A published flow
+// nobody can trigger is still not assigned to anyone.
+func publishFlowDoc(t *testing.T, srv *httptest.Server, name, doc string) int {
+	t.Helper()
+	var dep struct {
+		Version int `json:"version"`
+	}
+	if code := call(t, "PUT", srv.URL+"/api/v1/flows/"+name, adminToken, doc, &dep); code != 201 {
+		t.Fatalf("deploy %s = %d, want 201", name, code)
+	}
+	if code := call(t, "POST",
+		fmt.Sprintf("%s/api/v1/flows/%s/versions/%d/publish", srv.URL, name, dep.Version),
+		adminToken, "", nil); code != 200 {
+		t.Fatalf("publish %s = %d, want 200", name, code)
+	}
+	return dep.Version
 }
 
 // The finding, at the edge. Every one of the three routes must refuse a runner
@@ -164,7 +232,7 @@ func TestGrantedResolveReturnsTheFlowsOwnReferences(t *testing.T) {
 		`{"connector":"sftp","config":{"host":"h","password":{"$secret":"sftp-pw"}}}`); code != 201 {
 		t.Fatal("setup: put connection")
 	}
-	deployDraft(t, srv, "hooked", connectionFlow("hooked", "prod-sftp"))
+	deployPublishExpose(t, srv, "hooked", connectionFlow("hooked", "prod-sftp"))
 	secret := registerRunner(t, srv.URL, "granted-runner")
 
 	grant, code := directGrant(t, srv, secret, "hooked", []string{"prod-sftp"}, nil)
@@ -198,45 +266,181 @@ func TestGrantedResolveReturnsTheFlowsOwnReferences(t *testing.T) {
 	}
 }
 
-// ADR-0055 §3's whole point: the hub authorizes against a document IT holds.
-// A runner asserting that some document it was handed locally mentions a
-// secret gets nothing — otherwise the runner's own control API, which accepts
-// a posted flow document, would be a secret-exfiltration API.
-func TestNonQueueGrantOnlyCoversWhatAStoredFlowReferences(t *testing.T) {
+// THE REGRESSION FOR FINDING A (2026-08-23 review).
+//
+// A runner may not obtain a grant for a flow it was never assigned. Before
+// this, POST /api/v1/task-grants took a runner-chosen flow_name and authorized
+// it against the union of every stored version under it — so one compromised
+// runner credential minted capabilities for every secret in the tenant that any
+// flow happened to mention, repeatedly, with no execution attached.
+//
+// "payroll" here is a real, published flow with a real secret in it. The only
+// thing the runner lacks is an assignment: no webhook exposes it and no gateway
+// route points at it. That must be enough to refuse, AND the secret's value must
+// not appear anywhere in what the runner gets back.
+func TestARunnerCannotObtainAGrantForAFlowItWasNotAssigned(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs postgres")
+	}
+	const payrollValue = "PAYROLL-PLAINTEXT-0001"
+	srv := secretsServer(t)
+	if code := call(t, "PUT", srv.URL+"/api/v1/secrets/payroll-key", adminToken,
+		`{"value":"`+payrollValue+`"}`, nil); code != 201 {
+		t.Fatal("setup: put secret")
+	}
+	// Published, deployed, real — and exposed to nobody.
+	publishFlowDoc(t, srv, "payroll", secretFlow("payroll", "payroll-key"))
+	// A second flow this runner IS assigned, so the refusal below is about the
+	// assignment and not about the runner, the account, or the endpoint.
+	deployPublishExpose(t, srv, "hooked", secretFlow("hooked", "payroll-key"))
+	secret := registerRunner(t, srv.URL, "unassigned-runner")
+
+	var body errEnvelope
+	code := call(t, "POST", srv.URL+"/api/v1/executions/intent", secret,
+		`{"id":"aaaaaaaa-0000-4000-8000-000000000001","flow_name":"payroll"}`, &body)
+	if code != 403 {
+		t.Fatalf("intent for an unassigned flow = %d, want 403", code)
+	}
+	if body.Error.Code != "flow_not_assigned" {
+		t.Fatalf("error = %+v, want the flow_not_assigned code", body.Error)
+	}
+
+	// No intent means no grant: spending the id it tried to declare must fail
+	// too, so a runner cannot skip the refused step and go straight to the
+	// capability.
+	if _, code := grantForIntent(t, srv, secret,
+		"aaaaaaaa-0000-4000-8000-000000000001", nil, []string{"payroll-key"}); code != 403 {
+		t.Fatalf("grant from a refused intent = %d, want 403", code)
+	}
+
+	// And the value never came back on any of it. This is the assertion that
+	// makes the test about the secret rather than about a status code: a future
+	// change that "helpfully" returned the flow's config would fail here.
+	raw, _ := callGrantRaw(t, "POST", srv.URL+"/api/v1/executions/intent", secret, "",
+		`{"id":"aaaaaaaa-0000-4000-8000-000000000002","flow_name":"payroll"}`)
+	if strings.Contains(raw, payrollValue) {
+		t.Fatalf("the refusal carried the secret value: %s", raw)
+	}
+	// The runner's assigned flow references the SAME secret, so the account and
+	// the credential were never the obstacle — only the assignment was.
+	if _, code := directGrant(t, srv, secret, "hooked", nil, []string{"payroll-key"}); code != 201 {
+		t.Fatalf("grant for the ASSIGNED flow = %d, want 201; the test is measuring the wrong thing", code)
+	}
+	// And the endpoint is still the runner realm.
+	if code := call(t, "POST", srv.URL+"/api/v1/executions/intent", "",
+		`{"id":"aaaaaaaa-0000-4000-8000-000000000003","flow_name":"hooked"}`, nil); code != 401 {
+		t.Fatalf("unauthenticated intent = %d, want 401", code)
+	}
+}
+
+// THE REGRESSION FOR THE DRAFT ESCALATION (2026-08-23 review).
+//
+// A developer holds flows:write, which is enough to write a connection and
+// deploy a draft — and the old rule authorized against ANY stored version. So
+// adding {"$secret":"payroll-key"} to an unpublished draft handed every runner
+// in the tenant authority over that secret, with ADR-0054's publish separation
+// doing nothing about it.
+//
+// The intent pins the PUBLISHED version, so a reference that lives only in a
+// draft is unreachable no matter who asks.
+func TestADraftReferenceIsNotObtainableByAnyRunner(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs postgres")
+	}
+	const payrollValue = "PAYROLL-PLAINTEXT-0002"
+	srv := secretsServer(t)
+	for name, value := range map[string]string{"in-flow": "v", "payroll-key": payrollValue} {
+		if code := call(t, "PUT", srv.URL+"/api/v1/secrets/"+name, adminToken,
+			`{"value":"`+value+`"}`, nil); code != 201 {
+			t.Fatalf("setup: put secret %s", name)
+		}
+	}
+	// v1 is published and exposed; it references in-flow only.
+	deployPublishExpose(t, srv, "held", secretFlow("held", "in-flow"))
+	// The escalation attempt: a draft v2 that reaches for payroll-key.
+	deployDraft(t, srv, "held", secretFlow("held", "payroll-key"))
+
+	secret := registerRunner(t, srv.URL, "draft-runner")
+	id, code := openIntent(t, srv, secret, "held")
+	if code != 201 {
+		t.Fatalf("intent for the exposed flow = %d, want 201", code)
+	}
+	// The draft's reference is refused even though a stored version carries it.
+	var body errEnvelope
+	if code := call(t, "POST", srv.URL+"/api/v1/task-grants", secret,
+		`{"execution_id":"`+id+`","secret_names":["payroll-key"]}`, &body); code != 403 {
+		t.Fatalf("grant for a draft-only reference = %d, want 403", code)
+	}
+	if body.Error.Code != "task_grant_denied" {
+		t.Fatalf("error = %+v, want task_grant_denied", body.Error)
+	}
+	// The refusal did not leak the value it was protecting.
+	raw, _ := callGrantRaw(t, "POST", srv.URL+"/api/v1/task-grants", secret, "",
+		`{"execution_id":"`+id+`","secret_names":["payroll-key"]}`)
+	if strings.Contains(raw, payrollValue) {
+		t.Fatalf("the refusal carried the secret value: %s", raw)
+	}
+
+	// The PUBLISHED version's own reference still resolves, so the refusal
+	// above was about the version and not about the flow being broken.
+	grant, code := directGrant(t, srv, secret, "held", nil, []string{"in-flow"})
+	if code != 201 {
+		t.Fatalf("grant for the published reference = %d, want 201", code)
+	}
+	var out struct {
+		Secrets map[string]string `json:"secrets"`
+	}
+	if code := callGrant(t, "POST", srv.URL+"/api/v1/secrets/resolve", secret, grant,
+		`{"names":["in-flow"]}`, &out); code != 200 || out.Secrets["in-flow"] != "v" {
+		t.Fatalf("published-reference resolve = %d %v", code, out.Secrets)
+	}
+}
+
+// An intent is single-use, belongs to one runner, and cannot be re-declared.
+func TestExecutionIntentIsSingleUseAndRunnerBound(t *testing.T) {
 	if testing.Short() {
 		t.Skip("needs postgres")
 	}
 	srv := secretsServer(t)
-	for _, name := range []string{"in-flow", "payroll-key"} {
-		if code := call(t, "PUT", srv.URL+"/api/v1/secrets/"+name, adminToken,
-			`{"value":"v"}`, nil); code != 201 {
-			t.Fatalf("setup: put secret %s", name)
-		}
+	if code := call(t, "PUT", srv.URL+"/api/v1/secrets/in-flow", adminToken,
+		`{"value":"v"}`, nil); code != 201 {
+		t.Fatal("setup: put secret")
 	}
-	deployDraft(t, srv, "held", secretFlow("held", "in-flow"))
-	secret := registerRunner(t, srv.URL, "assert-runner")
+	deployPublishExpose(t, srv, "held", secretFlow("held", "in-flow"))
+	owner := registerRunner(t, srv.URL, "intent-owner")
+	thief := registerRunner(t, srv.URL, "intent-thief")
 
-	// A secret the stored flow does reference: granted.
-	if _, code := directGrant(t, srv, secret, "held", nil, []string{"in-flow"}); code != 201 {
-		t.Fatalf("grant for a referenced secret = %d, want 201", code)
+	id, code := openIntent(t, srv, owner, "held")
+	if code != 201 {
+		t.Fatalf("intent = %d", code)
 	}
-	// A real secret in the same account that the flow does not reference: no.
-	var body errEnvelope
-	code := call(t, "POST", srv.URL+"/api/v1/task-grants", secret,
-		`{"flow_name":"held","secret_names":["payroll-key"]}`, &body)
-	if code != 403 {
-		t.Fatalf("grant for an unreferenced secret = %d, want 403", code)
+	// Cross-runner: an intent id is not a secret — it is quoted to callers —
+	// so identity, not possession, has to be what stops another runner using it.
+	if _, code := grantForIntent(t, srv, thief, id, nil, []string{"in-flow"}); code != 403 {
+		t.Fatalf("another runner spent the intent: %d, want 403", code)
 	}
-	if body.Error.Code != "reference_not_in_flow" || !strings.Contains(body.Error.Message, "payroll-key") {
-		t.Fatalf("error = %+v, want the machine code and the refused name", body.Error)
+	// ...and that attempt did not burn the owner's one use.
+	if _, code := grantForIntent(t, srv, owner, id, nil, []string{"in-flow"}); code != 201 {
+		t.Fatalf("owner grant = %d, want 201 (the theft must not have spent it)", code)
 	}
-	// A flow the hub has never seen authorizes nothing at all.
-	if _, code := directGrant(t, srv, secret, "never-deployed", nil, []string{"in-flow"}); code != 404 {
-		t.Fatalf("grant for an unknown flow = %d, want 404", code)
+	// Replay: the same intent a second time.
+	if _, code := grantForIntent(t, srv, owner, id, nil, []string{"in-flow"}); code != 403 {
+		t.Fatalf("replayed intent = %d, want 403", code)
 	}
-	// And the endpoint is still the runner realm.
-	if _, code := directGrant(t, srv, "", "held", nil, []string{"in-flow"}); code != 401 {
-		t.Fatalf("unauthenticated grant request = %d, want 401", code)
+	// Re-declaring the same invocation is refused rather than authorized twice.
+	if code := call(t, "POST", srv.URL+"/api/v1/executions/intent", owner,
+		`{"id":"`+id+`","flow_name":"held"}`, nil); code != 403 {
+		t.Fatalf("re-declared invocation = %d, want 403", code)
+	}
+	// An id-less declaration is a client error, not a silent one.
+	if code := call(t, "POST", srv.URL+"/api/v1/executions/intent", owner,
+		`{"flow_name":"held"}`, nil); code != 422 {
+		t.Fatalf("intent with no id = %d, want 422", code)
+	}
+	// A grant request with no intent is refused before anything is looked up.
+	if code := call(t, "POST", srv.URL+"/api/v1/task-grants", owner,
+		`{"secret_names":["in-flow"]}`, nil); code != 422 {
+		t.Fatalf("grant with no execution_id = %d, want 422", code)
 	}
 }
 
@@ -252,7 +456,7 @@ func TestAGrantIsRefusedForAnotherRunner(t *testing.T) {
 		`{"value":"v"}`, nil); code != 201 {
 		t.Fatal("setup: put secret")
 	}
-	deployDraft(t, srv, "held", secretFlow("held", "in-flow"))
+	deployPublishExpose(t, srv, "held", secretFlow("held", "in-flow"))
 	owner := registerRunner(t, srv.URL, "owner")
 	other := registerRunner(t, srv.URL, "other")
 
@@ -282,7 +486,7 @@ func TestGrantRefusalsAreIndistinguishable(t *testing.T) {
 		`{"value":"v"}`, nil); code != 201 {
 		t.Fatal("setup: put secret")
 	}
-	deployDraft(t, srv, "held", secretFlow("held", "in-flow"))
+	deployPublishExpose(t, srv, "held", secretFlow("held", "in-flow"))
 	secret := registerRunner(t, srv.URL, "opaque-runner")
 	grant, _ := directGrant(t, srv, secret, "held", nil, []string{"in-flow"})
 	id, _, _ := strings.Cut(grant, ".")
@@ -316,7 +520,7 @@ func TestGrantIssueAndConsumeAreAudited(t *testing.T) {
 		`{"value":"SUPERSECRETVALUE"}`, nil); code != 201 {
 		t.Fatal("setup: put secret")
 	}
-	deployDraft(t, srv, "held", secretFlow("held", "in-flow"))
+	deployPublishExpose(t, srv, "held", secretFlow("held", "in-flow"))
 	secret := registerRunner(t, srv.URL, "audit-runner")
 	grant, _ := directGrant(t, srv, secret, "held", nil, []string{"in-flow"})
 	if code := callGrant(t, "POST", srv.URL+"/api/v1/secrets/resolve", secret, grant,
@@ -357,6 +561,13 @@ func TestGrantIssueAndConsumeAreAudited(t *testing.T) {
 func secretFlow(name, secret string) string {
 	return `{"name":"` + name + `",
 	  "source":{"connector":"gen","action":"gen","config":{"records":1,"auth":{"$secret":"` + secret + `"}}},
+	  "sink":{"connector":"gen","action":"discard"}}`
+}
+
+// bareFlow is a minimal document with no external references at all.
+func bareFlow(name string) string {
+	return `{"name":"` + name + `",
+	  "source":{"connector":"gen","action":"gen","config":{"records":1}},
 	  "sink":{"connector":"gen","action":"discard"}}`
 }
 

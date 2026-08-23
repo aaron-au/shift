@@ -53,8 +53,16 @@ type GrantScope struct {
 	RunnerID string
 	// TaskID is empty for the non-queue grant of ADR-0055 §3 (webhook, direct
 	// and synchronous executions never enter the queue, so they have no lease).
-	TaskID      string
-	Attempt     int
+	TaskID  string
+	Attempt int
+	// IntentID is the execution intent that funded a NON-QUEUE grant, and is
+	// empty for a queued one. It is what makes "which execution, of which
+	// version, on which runner" answerable from the capability itself rather
+	// than reconstructed from whatever is published at the time of asking.
+	IntentID string
+	// FlowVersion is the version whose document the authorized set was computed
+	// from. 0 for a queued grant, whose task row already records its own.
+	FlowVersion int
 	FlowName    string
 	Secrets     []string
 	Connections []string
@@ -93,17 +101,14 @@ type querier interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
-// IssueTaskGrant mints a grant for scope, valid for ttl.
+// There is deliberately NO exported "issue a grant for this scope" method.
 //
-// The queue path does NOT call this: Claim issues inside its own transaction
-// (issueTaskGrant below) so a lease and its grant commit together. This is the
-// non-queue entry point (ADR-0055 §3).
-func (s *Store) IssueTaskGrant(ctx context.Context, scope GrantScope, ttl time.Duration) (IssuedGrant, error) {
-	if ttl <= 0 {
-		ttl = 5 * time.Minute
-	}
-	return issueTaskGrant(ctx, s.pool, accountID(ctx), scope, time.Now().Add(ttl))
-}
+// Both issue sites are transactions that first establish an assignment the hub
+// made: Claim, which leases the task (queue path), and IssueGrantForIntent,
+// which spends an execution intent (non-queue path, ADR-0055 §3). An exported
+// primitive taking a caller-supplied scope is exactly what the 2026-08-23
+// review found — a way to mint authority from an assertion — so it is not
+// available to be called again by accident.
 
 // issueTaskGrant inserts one grant row under an explicit account and expiry.
 //
@@ -120,52 +125,216 @@ func issueTaskGrant(ctx context.Context, q querier, account string, scope GrantS
 	token := hex.EncodeToString(raw[:])
 	sum := sha256.Sum256([]byte(token))
 
-	var taskID *string
+	var taskID, intentID *string
 	if scope.TaskID != "" {
 		taskID = &scope.TaskID
+	}
+	if scope.IntentID != "" {
+		intentID = &scope.IntentID
 	}
 	id := newUUID()
 	if _, err := q.Exec(ctx,
 		`INSERT INTO task_grants
-		   (id, account_id, token_hash, runner_id, task_id, attempt, flow_name,
-		    secret_names, connection_names, expires_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-		id, account, sum[:], scope.RunnerID, taskID, scope.Attempt, scope.FlowName,
+		   (id, account_id, token_hash, runner_id, task_id, attempt, intent_id,
+		    flow_name, flow_version, secret_names, connection_names, expires_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+		id, account, sum[:], scope.RunnerID, taskID, scope.Attempt, intentID,
+		scope.FlowName, scope.FlowVersion,
 		nonNil(scope.Secrets), nonNil(scope.Connections), expires); err != nil {
 		return IssuedGrant{}, fmt.Errorf("store: issue task grant: %w", err)
 	}
 	return IssuedGrant{ID: id, Token: token}, nil
 }
 
-// ConsumeTaskGrant performs every ADR-0055 §2 check in one transaction and,
-// only if all of them pass, marks the grant consumed.
-//
-// Order is load-bearing. The row is read FOR UPDATE and every check runs in
-// Go against that snapshot before anything is written, so a grant is never
-// spent by a request that was going to be refused — spending it would let an
-// attacker with a stolen token burn the legitimate runner's one use and
-// convert a read attempt into a denial of service.
+// GrantedResolve is a verified resolve request: what the grant authorizes, the
+// connections it asked for, and the complete set of secret names about to be
+// decrypted — the request's own plus the ones those connections themselves
+// carry, which the runner cannot name until it has them (ADR-0034).
+type GrantedResolve struct {
+	GrantedNames
+	Connections []Connection
+	// SecretNames is the folded, already-checked set. Names only; a value
+	// never enters this package.
+	SecretNames []string
+}
+
+// MissingConnectionsError names requested connections with no stored row. It
+// is a distinct type because it is a 404 and not a refusal: the grant was
+// good, the connection is gone.
+type MissingConnectionsError struct{ Names []string }
+
+func (e *MissingConnectionsError) Error() string {
+	return "store: unknown connection(s): " + strings.Join(e.Names, ", ")
+}
+
+// ConnectionConfigError reports a stored connection whose config no longer
+// parses. Names the connection, never its contents.
+type ConnectionConfigError struct {
+	Name string
+	Err  error
+}
+
+func (e *ConnectionConfigError) Error() string {
+	return fmt.Sprintf("store: connection %q: %v", e.Name, e.Err)
+}
+func (e *ConnectionConfigError) Unwrap() error { return e.Err }
+
+// ConsumeTaskGrant verifies a grant and spends it, authorizing nothing else.
+// It is ResolveUnderGrant with no work in between.
 func (s *Store) ConsumeTaskGrant(ctx context.Context, req GrantRequest) (GrantedNames, error) {
-	tx, err := s.pool.Begin(ctx)
+	res, err := s.ResolveUnderGrant(ctx, req, nil)
 	if err != nil {
 		return GrantedNames{}, err
 	}
+	return res.GrantedNames, nil
+}
+
+// ResolveUnderGrant runs a whole resolve under one grant and spends the grant
+// LAST — only once a complete answer is in hand.
+//
+// The order is the fix for the second half of the 2026-08-23 review. The first
+// implementation committed consumed_at and only then did the real work: load
+// the connections, fold in their secret references, check those against the
+// grant, decrypt. A connection deleted mid-flight, a KEK provider having a bad
+// minute, or a plain database blip therefore spent the runner's ONE use on a
+// request that returned nothing. It failed closed, so it never widened access
+// — it just made an ordinary operational error unrecoverable, and the code
+// comment claiming consumption happened after "every check" was wrong.
+//
+// Now: verify, load, fold, re-check, hand the names to decrypt, and only then
+// consume. A failure anywhere before the last step leaves the grant unspent
+// and the runner free to retry under the same still-live lease.
+//
+// Two transactions rather than one, deliberately. Decryption goes through
+// kek.Provider, which is pluggable and may be a remote KMS (ADR-0010); holding
+// a row lock across a network call to somebody else's service is how a slow
+// dependency becomes a stalled hub. So the checks run in a read-only snapshot,
+// decrypt happens with no transaction open, and the consume re-runs EVERY
+// check — token, account, runner, expiry, live lease, and the folded name set
+// — before the conditional UPDATE that is the actual single-use arbiter. Two
+// concurrent requests both reach the UPDATE; exactly one wins, and the loser's
+// values are discarded unread.
+//
+// decrypt may be nil, for a route that resolves no secrets.
+func (s *Store) ResolveUnderGrant(ctx context.Context, req GrantRequest, decrypt func(*GrantedResolve) error) (*GrantedResolve, error) {
+	res, err := s.verifyGrant(ctx, req, decrypt != nil)
+	if err != nil {
+		return nil, err
+	}
+	if decrypt != nil {
+		if err := decrypt(res); err != nil {
+			return nil, err
+		}
+	}
+	// The commit re-checks the FOLDED set, not just the names the request
+	// carried: a connection edited between the two phases could have grown a
+	// reference the grant never covered, and the whole point of checking is
+	// that the answer is true at the moment it is handed over.
+	spend := req
+	spend.Secrets = res.SecretNames
+	if err := s.commitGrant(ctx, spend); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// verifyGrant runs every ADR-0055 §2 check against one consistent snapshot and
+// writes nothing. fold adds the secrets the requested connections themselves
+// reference, which is wanted only when something is about to be decrypted.
+func (s *Store) verifyGrant(ctx context.Context, req GrantRequest, fold bool) (*GrantedResolve, error) {
+	// READ ONLY is not decoration: it is the compiler for "this phase spends
+	// nothing". A stray write added here later fails against the database
+	// rather than silently reintroducing consume-first.
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, err
+	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	granted, err := checkGrant(ctx, tx, accountID(ctx), req, false)
+	if err != nil {
+		return nil, err
+	}
+	res := &GrantedResolve{GrantedNames: granted, SecretNames: dedupe(req.Secrets)}
+
+	if len(req.Connections) > 0 {
+		conns, err := queryConnectionsIn(ctx, tx, accountID(ctx), req.Connections)
+		if err != nil {
+			return nil, err
+		}
+		if missing := missingNames(req.Connections, conns); len(missing) > 0 {
+			return nil, &MissingConnectionsError{Names: missing}
+		}
+		res.Connections = conns
+	}
+	if fold {
+		names := append([]string{}, req.Secrets...)
+		for _, c := range res.Connections {
+			refs, err := flowdoc.ConfigSecretRefs(c.Config)
+			if err != nil {
+				return nil, &ConnectionConfigError{Name: c.Name, Err: err}
+			}
+			names = append(names, refs...)
+		}
+		res.SecretNames = dedupe(names)
+		// The folded names were never in the request, so the check above did
+		// not see them — and they are about to be decrypted, so they get the
+		// same rule. Under normal operation every one is already inside the
+		// grant, which was computed transitively at issue; one that is not
+		// means the connection changed since, and resolving it would hand back
+		// a secret this execution was never authorized for.
+		if extra := notIn(res.SecretNames, granted.Secrets); len(extra) > 0 {
+			return nil, fmt.Errorf("%w: connection(s) reference secret(s) outside this grant: %s",
+				ErrGrantDenied, strings.Join(extra, ", "))
+		}
+	}
+	return res, nil
+}
+
+// commitGrant re-verifies and spends. The conditional UPDATE is the single-use
+// arbiter — the read above informs the error message, the write decides.
+func (s *Store) commitGrant(ctx context.Context, req GrantRequest) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := checkGrant(ctx, tx, accountID(ctx), req, true); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx,
+		`UPDATE task_grants SET consumed_at = now() WHERE id = $1 AND consumed_at IS NULL`, req.ID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: grant already consumed", ErrGrantDenied)
+	}
+	return tx.Commit(ctx)
+}
+
+// checkGrant is the single implementation of "may this request have these
+// names". It runs identically in the verify phase and again in the commit
+// phase; a second implementation would be a second answer to the question the
+// whole ADR exists to answer once.
+func checkGrant(ctx context.Context, q querier, account string, req GrantRequest, forUpdate bool) (GrantedNames, error) {
+	sql := `SELECT account_id, token_hash, runner_id, task_id, flow_name,
+	               secret_names, connection_names, consumed_at, expires_at > now()
+	          FROM task_grants WHERE id = $1`
+	if forUpdate {
+		sql += ` FOR UPDATE`
+	}
 	var (
-		account, runnerID, flowName string
-		tokenHash                   []byte
-		taskID                      *string
-		secretNames, connNames      []string
-		consumed                    *time.Time
-		unexpired                   bool
+		grantAccount, runnerID, flowName string
+		tokenHash                        []byte
+		taskID                           *string
+		secretNames, connNames           []string
+		consumed                         *time.Time
+		unexpired                        bool
 	)
-	err = tx.QueryRow(ctx,
-		`SELECT account_id, token_hash, runner_id, task_id, flow_name,
-		        secret_names, connection_names, consumed_at, expires_at > now()
-		   FROM task_grants WHERE id = $1
-		   FOR UPDATE`, req.ID).Scan(
-		&account, &tokenHash, &runnerID, &taskID, &flowName,
+	err := q.QueryRow(ctx, sql, req.ID).Scan(
+		&grantAccount, &tokenHash, &runnerID, &taskID, &flowName,
 		&secretNames, &connNames, &consumed, &unexpired)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
@@ -195,7 +364,7 @@ func (s *Store) ConsumeTaskGrant(ctx context.Context, req GrantRequest) (Granted
 	// Tenancy, then identity. A grant is not bearer-transferable: a token
 	// lifted off one runner must not work on another, or the whole exercise
 	// reduces to "hold any runner credential and any grant token".
-	if account != accountID(ctx) {
+	if grantAccount != account {
 		return GrantedNames{}, fmt.Errorf("%w: account mismatch", ErrGrantDenied)
 	}
 	if runnerID != req.RunnerID {
@@ -207,12 +376,12 @@ func (s *Store) ConsumeTaskGrant(ctx context.Context, req GrantRequest) (Granted
 	// zombie-result rejection); it is now equally forbidden to decrypt.
 	if taskID != nil {
 		var live bool
-		err = tx.QueryRow(ctx,
+		err = q.QueryRow(ctx,
 			`SELECT EXISTS (
 			   SELECT 1 FROM tasks
 			    WHERE id = $1 AND account_id = $2 AND leased_by = $3
 			      AND state = 'leased' AND lease_expires_at > now())`,
-			*taskID, account, runnerID).Scan(&live)
+			*taskID, grantAccount, runnerID).Scan(&live)
 		if err != nil {
 			return GrantedNames{}, err
 		}
@@ -230,21 +399,11 @@ func (s *Store) ConsumeTaskGrant(ctx context.Context, req GrantRequest) (Granted
 			ErrGrantDenied, strings.Join(extra, ", "))
 	}
 
-	// Single use. The WHERE clause repeats the unconsumed check so the write
-	// itself is the arbiter under concurrency, not the read above.
-	tag, err := tx.Exec(ctx,
-		`UPDATE task_grants SET consumed_at = now() WHERE id = $1 AND consumed_at IS NULL`, req.ID)
-	if err != nil {
-		return GrantedNames{}, err
-	}
-	if tag.RowsAffected() == 0 {
-		return GrantedNames{}, fmt.Errorf("%w: grant already consumed", ErrGrantDenied)
-	}
 	out := GrantedNames{FlowName: flowName, Secrets: secretNames, Connections: connNames}
 	if taskID != nil {
 		out.TaskID = *taskID
 	}
-	return out, tx.Commit(ctx)
+	return out, nil
 }
 
 // SweepTaskGrants deletes expired and consumed grants. It returns how many it
@@ -334,72 +493,16 @@ func connectionSecretRefs(ctx context.Context, q querier, account string, names 
 	return out, rows.Err()
 }
 
-// ConnectionSecretRefs reports the {"$secret":…} names inside the named
-// connections.
+// There is deliberately NO "scope for this flow name" query any more.
 //
-// The non-queue grant needs it for the same reason Claim does: a runner cannot
-// name a connection's own credential until it HAS the connection, so a grant
-// covering only what the runner asked for would refuse the one-round-trip
-// bootstrap that exists precisely to avoid asking twice (ADR-0035 §3). The
-// caller has already established that the connections are in scope.
-func (s *Store) ConnectionSecretRefs(ctx context.Context, names []string) ([]string, error) {
-	refs, err := connectionSecretRefs(ctx, s.pool, accountID(ctx), names)
-	if err != nil {
-		return nil, err
-	}
-	return dedupe(refs), nil
-}
-
-// FlowGrantScope is the authorized set for a NON-QUEUE execution (ADR-0055
-// §3): the union of the references appearing in any stored version of the
-// named flow, plus the secrets inside the connections those versions use.
-//
-// ANY stored version, not only the published one. The studio's run-now and the
-// runner-direct execute/run paths deliberately execute DRAFT versions — that
-// is what "try this before publishing it" means, and store.Enqueue accepts an
-// explicit draft version for exactly that reason. Restricting to the published
-// version would break authoring on the most common path in the product while
-// closing nothing: every version under this name was written by a human who
-// could already read and edit the published one.
-//
-// What it does NOT do is take the runner's word for it. The hub authorizes
-// against a document it holds, so a document handed straight to a runner's
-// control API cannot name a secret no stored version of that flow references.
-func (s *Store) FlowGrantScope(ctx context.Context, flowName string) (secrets, connections []string, err error) {
-	rows, err := s.pool.Query(ctx,
-		`SELECT fv.document
-		   FROM flow_versions fv
-		   JOIN flows f ON f.id = fv.flow_id
-		  WHERE f.account_id = $1 AND f.name = $2`,
-		accountID(ctx), flowName)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer rows.Close()
-	var docs [][]byte
-	for rows.Next() {
-		var raw []byte
-		if err := rows.Scan(&raw); err != nil {
-			return nil, nil, err
-		}
-		docs = append(docs, raw)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, err
-	}
-	if len(docs) == 0 {
-		return nil, nil, ErrNotFound
-	}
-	for _, raw := range docs {
-		s2, c2, err := documentGrantScope(ctx, s.pool, accountID(ctx), raw)
-		if err != nil {
-			return nil, nil, err
-		}
-		secrets = append(secrets, s2...)
-		connections = append(connections, c2...)
-	}
-	return dedupe(secrets), dedupe(connections), nil
-}
+// FlowGrantScope used to answer exactly that, as the union of the references
+// in EVERY stored version of a named flow, and it was the second half of the
+// 2026-08-23 finding. It admitted drafts, so a developer with flows:write
+// could add a reference to an unpublished version and hand every runner in the
+// tenant authority over that secret; and it answered for any name a runner
+// cared to type, so it proved possession of a name rather than assignment of
+// work. The non-queue path now goes through an execution intent
+// (execution_intents.go), which pins ONE published version chosen by the hub.
 
 // notIn returns the requested names absent from granted.
 func notIn(want, granted []string) []string {

@@ -208,6 +208,7 @@ func sweepCases() []sweepCase {
 		{pattern: "POST /api/v1/runners/register", path: "/api/v1/runners/register", body: badJSON, want: 400},
 		{pattern: "POST /api/v1/runners/certificate", path: "/api/v1/runners/certificate", realm: "runner", body: badJSON, want: 400},
 		{pattern: "POST /api/v1/lease", path: "/api/v1/lease", realm: "runner", body: badJSON, want: 400},
+		{pattern: "POST /api/v1/executions/intent", path: "/api/v1/executions/intent", realm: "runner", body: badJSON, want: 400},
 		{pattern: "POST /api/v1/task-grants", path: "/api/v1/task-grants", realm: "runner", body: badJSON, want: 400},
 		{pattern: "POST /api/v1/tasks/{id}/heartbeat", path: "/api/v1/tasks/" + ghostID + "/heartbeat",
 			realm: "runner", body: `{}`, want: 409},

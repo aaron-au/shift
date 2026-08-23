@@ -511,18 +511,63 @@ func (c *Client) ResolveTaskConfig(ctx context.Context, grant TaskGrant, connect
 	return out.Connections, out.Secrets, nil
 }
 
-// RequestTaskGrant asks the hub for a capability covering one non-queue
-// execution — a webhook, a direct POST, or a synchronous run (ADR-0055 §3).
+// ExecutionIntent is the hub's authorization for ONE non-queue execution
+// (ADR-0055 §3): this runner, this flow, this published version, once.
+type ExecutionIntent struct {
+	ID          string `json:"id"`
+	FlowName    string `json:"flow"`
+	FlowVersion int    `json:"version"`
+	Assignment  string `json:"assignment"`
+}
+
+// OpenExecutionIntent declares a non-queue execution to the hub and asks it to
+// authorize it — a webhook, a gateway request, a direct POST, or a synchronous
+// run (ADR-0016).
 //
-// These never enter the hub queue (ADR-0016), so there is no lease to carry a
-// grant and the runner must ask. The hub issues one ONLY for references that
-// appear in a flow document it already holds under this name: a document
-// handed straight to this runner's control API cannot name a secret no stored
-// version of that flow references, which is what stops the runner's own API
-// from being a secret-exfiltration API.
-func (c *Client) RequestTaskGrant(ctx context.Context, flowName string, connections, secrets []string) (TaskGrant, error) {
+// The runner cannot authorize itself. It says which flow it is about to run
+// and under which invocation id; the hub answers from what IT knows — whether
+// a published version exists, and whether this hub currently exposes that flow
+// to this runner as an enabled webhook or a matching gateway route. A flow
+// this runner was never given is refused here, before any capability exists.
+//
+// The id is the runner's because it is the same id quoted to the caller on the
+// accept path (ADR-0042 §3a): an intent is traceable to a request someone
+// actually made, and declaring the same invocation twice is refused rather
+// than authorized twice.
+func (c *Client) OpenExecutionIntent(ctx context.Context, id, flowName string) (ExecutionIntent, error) {
+	raw, err := json.Marshal(map[string]any{"id": id, "flow_name": flowName})
+	if err != nil {
+		return ExecutionIntent{}, err
+	}
+	resp, err := c.do(ctx, http.MethodPost, "/api/v1/executions/intent", string(raw))
+	if err != nil {
+		return ExecutionIntent{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusCreated {
+		return ExecutionIntent{}, fmt.Errorf("hubclient: execution intent for flow %q: %s", flowName, readErr(resp))
+	}
+	var in ExecutionIntent
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&in); err != nil {
+		return ExecutionIntent{}, fmt.Errorf("hubclient: execution intent for flow %q: %w", flowName, err)
+	}
+	if in.ID == "" {
+		return ExecutionIntent{}, fmt.Errorf("hubclient: execution intent for flow %q: hub returned an empty intent", flowName)
+	}
+	return in, nil
+}
+
+// RequestTaskGrant spends an execution intent and returns the capability that
+// resolves that execution's secrets (ADR-0055 §3).
+//
+// It takes an INTENT, not a flow name. The flow, and the exact published
+// version the grant is computed from, are the hub's decision recorded in the
+// intent — a runner that could name its own flow here could mint authority for
+// any flow in the tenant, including ones it was never given and drafts nobody
+// published, which is precisely the hole this closed.
+func (c *Client) RequestTaskGrant(ctx context.Context, intent ExecutionIntent, connections, secrets []string) (TaskGrant, error) {
 	raw, err := json.Marshal(map[string]any{
-		"flow_name": flowName, "secret_names": secrets, "connection_names": connections,
+		"execution_id": intent.ID, "secret_names": secrets, "connection_names": connections,
 	})
 	if err != nil {
 		return TaskGrant{}, err
@@ -533,14 +578,14 @@ func (c *Client) RequestTaskGrant(ctx context.Context, flowName string, connecti
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusCreated {
-		return TaskGrant{}, fmt.Errorf("hubclient: task grant for flow %q: %s", flowName, readErr(resp))
+		return TaskGrant{}, fmt.Errorf("hubclient: task grant for flow %q: %s", intent.FlowName, readErr(resp))
 	}
 	var g TaskGrant
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&g); err != nil {
-		return TaskGrant{}, fmt.Errorf("hubclient: task grant for flow %q: %w", flowName, err)
+		return TaskGrant{}, fmt.Errorf("hubclient: task grant for flow %q: %w", intent.FlowName, err)
 	}
 	if g.ID == "" || g.Token == "" {
-		return TaskGrant{}, fmt.Errorf("hubclient: task grant for flow %q: hub returned an empty grant", flowName)
+		return TaskGrant{}, fmt.Errorf("hubclient: task grant for flow %q: hub returned an empty grant", intent.FlowName)
 	}
 	return g, nil
 }

@@ -271,8 +271,9 @@ func TestResolveConnectionsIsRunnerRealm(t *testing.T) {
 		t.Fatal("setup: put connection")
 	}
 	// The route also needs a task grant now (ADR-0055), and a grant only
-	// exists for references a stored flow carries — so the flow comes first.
-	deployDraft(t, srv, "conn-flow", connectionFlow("conn-flow", "prod-sftp"))
+	// exists for an execution the hub authorized — so the flow has to be
+	// published and exposed before a runner can ask for anything at all.
+	deployPublishExpose(t, srv, "conn-flow", connectionFlow("conn-flow", "prod-sftp"))
 	secret := registerRunner(t, srv.URL, "conn-runner")
 	grant, code := directGrant(t, srv, secret, "conn-flow", []string{"prod-sftp"}, nil)
 	if code != 201 {
@@ -304,22 +305,35 @@ func TestResolveConnectionsIsRunnerRealm(t *testing.T) {
 
 	// A connection that WAS referenced when the grant was issued and has since
 	// been deleted still reaches the resolve handler, and must 404 rather than
-	// come back as a silent omission. The draft flow is unpublished, so the
-	// in-use guard does not block the delete.
+	// come back as a silent omission. The sequence is the real one: the author
+	// publishes a version that no longer uses the connection (which is what
+	// lifts the in-use guard) and then deletes it, while a runner is holding a
+	// grant issued against the older version.
 	if code := putConnection(t, srv, "vanishing", sftpConnection); code != 201 {
 		t.Fatal("setup: put vanishing connection")
 	}
-	deployDraft(t, srv, "vanish-flow", connectionFlow("vanish-flow", "vanishing"))
+	deployPublishExpose(t, srv, "vanish-flow", connectionFlow("vanish-flow", "vanishing"))
 	vanishGrant, code := directGrant(t, srv, secret, "vanish-flow", []string{"vanishing"}, nil)
 	if code != 201 {
 		t.Fatalf("setup: vanishing grant = %d", code)
 	}
+	publishFlowDoc(t, srv, "vanish-flow", bareFlow("vanish-flow"))
 	if code := call(t, "DELETE", srv.URL+"/api/v1/connections/vanishing", adminToken, "", nil); code != 204 {
 		t.Fatalf("setup: delete vanishing = %d", code)
 	}
 	if code := callGrant(t, "POST", srv.URL+"/api/v1/connections/resolve", secret, vanishGrant,
 		`{"names":["vanishing"]}`, nil); code != 404 {
 		t.Fatalf("resolve of a granted-but-deleted connection = %d, want 404", code)
+	}
+	// THE REGRESSION FOR FINDING B, at the edge: that 404 must not have SPENT
+	// the grant. Consume-first burned a runner's one use on an operational
+	// error, so the task failed instead of retrying under a still-live lease.
+	if code := putConnection(t, srv, "vanishing", sftpConnection); code != 201 {
+		t.Fatal("restore: put vanishing connection")
+	}
+	if code := callGrant(t, "POST", srv.URL+"/api/v1/connections/resolve", secret, vanishGrant,
+		`{"names":["vanishing"]}`, nil); code != 200 {
+		t.Fatalf("retry after a failed resolve = %d, want 200; the failure spent the grant", code)
 	}
 
 	// The request-shape checks run BEFORE the grant is consumed, so a
@@ -378,7 +392,7 @@ func TestResolveTaskConfigReturnsConnectionsAndTheirSecrets(t *testing.T) {
 		`{"connector":"sftp","config":{"host":"h","password":{"$secret":"sftp-pw"}}}`); code != 201 {
 		t.Fatal("setup: put connection")
 	}
-	deployDraft(t, srv, "tc-flow", connectionFlow("tc-flow", "prod-sftp"))
+	deployPublishExpose(t, srv, "tc-flow", connectionFlow("tc-flow", "prod-sftp"))
 	secret := registerRunner(t, srv.URL, "tc-runner")
 	grant, code := directGrant(t, srv, secret, "tc-flow", []string{"prod-sftp"}, nil)
 	if code != 201 {
@@ -426,8 +440,8 @@ func TestResolveTaskConfigRejectsUnknownNames(t *testing.T) {
 	if code := putConnection(t, srv, "doomed-conn", sftpConnection); code != 201 {
 		t.Fatal("setup: put connection")
 	}
-	deployDraft(t, srv, "doomed-flow", connectionFlow("doomed-flow", "doomed-conn"))
-	deployDraft(t, srv, "doomed-secret-flow", secretFlow("doomed-secret-flow", "doomed"))
+	deployPublishExpose(t, srv, "doomed-flow", connectionFlow("doomed-flow", "doomed-conn"))
+	deployPublishExpose(t, srv, "doomed-secret-flow", secretFlow("doomed-secret-flow", "doomed"))
 	secret := registerRunner(t, srv.URL, "tc-runner2")
 
 	connGrant, code := directGrant(t, srv, secret, "doomed-flow", []string{"doomed-conn"}, nil)
@@ -438,6 +452,10 @@ func TestResolveTaskConfigRejectsUnknownNames(t *testing.T) {
 	if code != 201 {
 		t.Fatalf("setup: secret grant = %d", code)
 	}
+	// The published version has to stop referencing the connection before the
+	// in-use guard will release it — which is exactly the sequence an author
+	// follows, and exactly when a runner is most likely to be mid-flight.
+	publishFlowDoc(t, srv, "doomed-flow", bareFlow("doomed-flow"))
 	if code := call(t, "DELETE", srv.URL+"/api/v1/connections/doomed-conn", adminToken, "", nil); code != 204 {
 		t.Fatalf("setup: delete connection = %d", code)
 	}
@@ -452,6 +470,22 @@ func TestResolveTaskConfigRejectsUnknownNames(t *testing.T) {
 	if code := callGrant(t, "POST", srv.URL+"/api/v1/task-config/resolve", secret, secretGrant,
 		`{"connections":[],"secrets":["doomed"]}`, nil); code != 404 {
 		t.Errorf("deleted secret = %d, want 404", code)
+	}
+	// THE REGRESSION FOR FINDING B, driven by a deleted SECRET rather than a
+	// deleted connection: the 404 above must have left both grants unspent, so
+	// putting the secret back and retrying under the SAME grant works.
+	if code := call(t, "PUT", srv.URL+"/api/v1/secrets/doomed", adminToken, `{"value":"v2"}`, nil); code != 201 {
+		t.Fatalf("restore: put secret = %d", code)
+	}
+	var out struct {
+		Secrets map[string]string `json:"secrets"`
+	}
+	if code := callGrant(t, "POST", srv.URL+"/api/v1/task-config/resolve", secret, secretGrant,
+		`{"connections":[],"secrets":["doomed"]}`, &out); code != 200 {
+		t.Fatalf("retry after a failed secret resolve = %d, want 200; the failure spent the grant", code)
+	}
+	if out.Secrets["doomed"] != "v2" {
+		t.Fatalf("retry returned %v, want the restored value", out.Secrets)
 	}
 	// A name no stored flow references never gets a grant in the first place.
 	if _, code := directGrant(t, srv, secret, "doomed-flow", []string{"ghost"}, nil); code != 403 {
@@ -471,9 +505,7 @@ func TestResolveTaskConfigEmptyRequest(t *testing.T) {
 		t.Skip("needs postgres")
 	}
 	srv := secretsServer(t)
-	deployDraft(t, srv, "bare", `{"name":"bare",
-	  "source":{"connector":"gen","action":"gen","config":{"records":1}},
-	  "sink":{"connector":"gen","action":"discard"}}`)
+	deployPublishExpose(t, srv, "bare", bareFlow("bare"))
 	secret := registerRunner(t, srv.URL, "tc-runner3")
 	grant, code := directGrant(t, srv, secret, "bare", nil, nil)
 	if code != 201 {

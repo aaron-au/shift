@@ -286,9 +286,10 @@ func TestAuditActorPerRealm(t *testing.T) {
 	if c := call(t, "PUT", srv.URL+"/api/v1/secrets/api_key", adminToken, `{"value":"v"}`, nil); c != 201 {
 		t.Fatalf("put secret = %d", c)
 	}
-	// Resolution needs a task grant (ADR-0055), and a grant needs a stored
-	// flow that references the secret.
-	deployDraft(t, srv, "keyed", secretFlow("keyed", "api_key"))
+	// Resolution needs a task grant (ADR-0055), and a grant needs an execution
+	// intent — so the flow has to be published AND exposed to runners, not
+	// merely stored.
+	deployPublishExpose(t, srv, "keyed", secretFlow("keyed", "api_key"))
 	secret := registerRunner(t, srv.URL, "actor-runner")
 	grant, gc := directGrant(t, srv, secret, "keyed", nil, []string{"api_key"})
 	if gc != 201 {
