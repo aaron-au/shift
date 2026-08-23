@@ -22,6 +22,7 @@ import (
 	"github.com/aaron-au/shift/hub/internal/connpolicy"
 	"github.com/aaron-au/shift/hub/internal/gwpush"
 	"github.com/aaron-au/shift/hub/internal/oidcauth"
+	"github.com/aaron-au/shift/hub/internal/perm"
 	"github.com/aaron-au/shift/hub/internal/pki"
 	"github.com/aaron-au/shift/hub/internal/ratelimit"
 	"github.com/aaron-au/shift/hub/internal/scheduler"
@@ -143,8 +144,8 @@ func Handler(st *store.Store, opts Options) (http.Handler, error) {
 			"break_glass": opts.AdminToken != "",
 		})
 	}))
-	mux.Handle("GET /api/v1/stats", a.admin(a.stats))
-	mux.Handle("GET /api/v1/audit", a.admin(a.listAudit)) // M6b
+	mux.Handle("GET /api/v1/stats", a.can(perm.ExecRead, a.stats))
+	mux.Handle("GET /api/v1/audit", a.can(perm.AuditRead, a.listAudit)) // M6b
 
 	if opts.MetricsHandler != nil {
 		// publicLimit fronts the scrape (no-op unless the public class is
@@ -163,26 +164,28 @@ func Handler(st *store.Store, opts Options) (http.Handler, error) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	// Admin realm.
-	mux.Handle("POST /api/v1/runner-tokens", a.admin(a.createRunnerToken))
-	mux.Handle("GET /api/v1/runners", a.admin(a.listRunners))
-	mux.Handle("DELETE /api/v1/runners/{id}", a.admin(a.deleteRunner))                // ADR-0044: decommission = revoke
-	mux.Handle("POST /api/v1/gateways", a.admin(a.createGateway))                     // ADR-0049
-	mux.Handle("GET /api/v1/gateways", a.admin(a.listGateways))                       // ADR-0049
-	mux.Handle("GET /api/v1/gateways/{id}", a.admin(a.getGateway))                    // ADR-0049
-	mux.Handle("POST /api/v1/gateways/{id}/adopt", a.admin(a.adoptGateway))           // ADR-0049 §2
-	mux.Handle("POST /api/v1/gateways/{id}/rotate", a.admin(a.rotateGatewayAdoption)) // ADR-0049 §4
-	mux.Handle("DELETE /api/v1/gateways/{id}", a.admin(a.deleteGateway))              // deletion = revocation
-	mux.Handle("PUT /api/v1/gateways/{id}/trusted-proxies", a.admin(a.setGatewayTrustedProxies))
-	mux.Handle("POST /api/v1/routes", a.admin(a.createRoute))        // ADR-0038 §5
-	mux.Handle("GET /api/v1/routes", a.admin(a.listRoutes))          // ADR-0038 §5
-	mux.Handle("DELETE /api/v1/routes/{id}", a.admin(a.deleteRoute)) // ADR-0038 §5
-	mux.Handle("POST /api/v1/routes/{id}/rotate-token", a.admin(a.rotateRouteToken))
-	mux.Handle("GET /api/v1/gateways/sync", a.runner(a.syncGateways))                                         // ADR-0038 §4
-	mux.Handle("GET /api/v1/connectors/{name}/versions/{version}/references", a.admin(a.connectorReferences)) // ADR-0047 §2
-	mux.Handle("POST /api/v1/connectors/collect", a.admin(a.collectConnectors))                               // ADR-0047 §2
-	mux.Handle("GET /api/v1/connectors/eol", a.admin(a.listEOLs))                                             // ADR-0047 §7
-	mux.Handle("POST /api/v1/connectors/{name}/versions/{version}/eol", a.admin(a.setConnectorEOL))           // ADR-0047 §7
+	// Human realm. Every route names the ONE permission it needs (ADR-0054):
+	// reading the flow list and rotating the KEK were the same privilege
+	// before this, and so were listing runners and publishing a connector.
+	mux.Handle("POST /api/v1/runner-tokens", a.can(perm.RunnersAdmin, a.createRunnerToken))
+	mux.Handle("GET /api/v1/runners", a.can(perm.RunnersRead, a.listRunners))
+	mux.Handle("DELETE /api/v1/runners/{id}", a.can(perm.RunnersAdmin, a.deleteRunner))                 // ADR-0044: decommission = revoke
+	mux.Handle("POST /api/v1/gateways", a.can(perm.GatewaysAdmin, a.createGateway))                     // ADR-0049
+	mux.Handle("GET /api/v1/gateways", a.can(perm.GatewaysRead, a.listGateways))                        // ADR-0049
+	mux.Handle("GET /api/v1/gateways/{id}", a.can(perm.GatewaysRead, a.getGateway))                     // ADR-0049
+	mux.Handle("POST /api/v1/gateways/{id}/adopt", a.can(perm.GatewaysAdmin, a.adoptGateway))           // ADR-0049 §2
+	mux.Handle("POST /api/v1/gateways/{id}/rotate", a.can(perm.GatewaysAdmin, a.rotateGatewayAdoption)) // ADR-0049 §4
+	mux.Handle("DELETE /api/v1/gateways/{id}", a.can(perm.GatewaysAdmin, a.deleteGateway))              // deletion = revocation
+	mux.Handle("PUT /api/v1/gateways/{id}/trusted-proxies", a.can(perm.GatewaysAdmin, a.setGatewayTrustedProxies))
+	mux.Handle("POST /api/v1/routes", a.can(perm.GatewaysAdmin, a.createRoute))        // ADR-0038 §5
+	mux.Handle("GET /api/v1/routes", a.can(perm.GatewaysRead, a.listRoutes))           // ADR-0038 §5
+	mux.Handle("DELETE /api/v1/routes/{id}", a.can(perm.GatewaysAdmin, a.deleteRoute)) // ADR-0038 §5
+	mux.Handle("POST /api/v1/routes/{id}/rotate-token", a.can(perm.GatewaysAdmin, a.rotateRouteToken))
+	mux.Handle("GET /api/v1/gateways/sync", a.runner(a.syncGateways))                                                            // ADR-0038 §4
+	mux.Handle("GET /api/v1/connectors/{name}/versions/{version}/references", a.can(perm.ConnectorsRead, a.connectorReferences)) // ADR-0047 §2
+	mux.Handle("POST /api/v1/connectors/collect", a.can(perm.ConnectorsPublish, a.collectConnectors))                            // ADR-0047 §2
+	mux.Handle("GET /api/v1/connectors/eol", a.can(perm.ConnectorsRead, a.listEOLs))                                             // ADR-0047 §7
+	mux.Handle("POST /api/v1/connectors/{name}/versions/{version}/eol", a.can(perm.ConnectorsPublish, a.setConnectorEOL))        // ADR-0047 §7
 	// Bulk upgrade, three staged steps (ADR-0047 §9).
 	//
 	// Batches live at their OWN prefix rather than under /connectors/. They are
@@ -190,43 +193,57 @@ func Handler(st *store.Store, opts Options) (http.Handler, error) {
 	// nesting would also be ambiguous: `/connectors/upgrades/{id}` and
 	// `/connectors/{name}/upgrade` both match `/connectors/upgrades/upgrade`,
 	// with neither more specific, which stdlib routing rejects at registration.
-	mux.Handle("GET /api/v1/connectors/{name}/upgrade", a.admin(a.locateUpgrades))         // §9 step 1
-	mux.Handle("POST /api/v1/connectors/{name}/upgrade/test", a.admin(a.stageUpgradeTest)) // §9 step 2
-	mux.Handle("GET /api/v1/connector-upgrades", a.admin(a.listUpgradeBatches))            // §9 audit
-	mux.Handle("GET /api/v1/connector-upgrades/{id}", a.admin(a.getUpgradeBatch))          // §9 progress
-	mux.Handle("POST /api/v1/connector-upgrades/{id}/publish", a.admin(a.publishUpgradeBatch))
-	mux.Handle("PUT /api/v1/runners/{id}/labels", a.admin(a.setRunnerLabels)) // ADR-0041 §3
-	mux.Handle("PUT /api/v1/runners/{id}/tier", a.admin(a.setRunnerTier))     // ADR-0048 §1
-	mux.Handle("PUT /api/v1/flows/{name}", a.admin(a.deployFlow))
-	mux.Handle("GET /api/v1/flows", a.admin(a.listFlows))
-	mux.Handle("GET /api/v1/flows/{name}", a.admin(a.getFlow))
-	mux.Handle("GET /api/v1/flows/{name}/graph", a.admin(a.getFlowGraph))
-	mux.Handle("POST /api/v1/flows/review", a.admin(a.reviewFlow))             // ADR-0042 §7
-	mux.Handle("GET /api/v1/flows/{name}/review", a.admin(a.reviewStoredFlow)) // ADR-0042 §7
-	mux.Handle("GET /api/v1/review-checks", a.admin(a.listReviewChecks))
-	mux.Handle("POST /api/v1/flows/{name}/versions/{version}/publish", a.admin(a.publishFlow))
-	mux.Handle("POST /api/v1/flows/{name}/execute", a.admin(a.executeFlow))
-	mux.Handle("PUT /api/v1/flows/{name}/schedule", a.admin(a.putSchedule))
-	mux.Handle("GET /api/v1/flows/{name}/schedule", a.admin(a.getSchedule))
-	mux.Handle("DELETE /api/v1/flows/{name}/schedule", a.admin(a.deleteSchedule))
-	mux.Handle("GET /api/v1/schedules", a.admin(a.listSchedules))
-	mux.Handle("PUT /api/v1/webhooks/{name}", a.admin(a.putWebhook))
-	mux.Handle("GET /api/v1/webhooks", a.admin(a.listWebhooks))
-	mux.Handle("DELETE /api/v1/webhooks/{name}", a.admin(a.deleteWebhook))
+	mux.Handle("GET /api/v1/connectors/{name}/upgrade", a.can(perm.ConnectorsRead, a.locateUpgrades))  // §9 step 1
+	mux.Handle("POST /api/v1/connectors/{name}/upgrade/test", a.can(perm.ExecRun, a.stageUpgradeTest)) // §9 step 2
+	mux.Handle("GET /api/v1/connector-upgrades", a.can(perm.ConnectorsRead, a.listUpgradeBatches))     // §9 audit
+	mux.Handle("GET /api/v1/connector-upgrades/{id}", a.can(perm.ConnectorsRead, a.getUpgradeBatch))   // §9 progress
+	// Step 3 republishes flows, so it is flows:publish and not a connector
+	// permission: what it changes is which version of a flow runs.
+	mux.Handle("POST /api/v1/connector-upgrades/{id}/publish", a.can(perm.FlowsPublish, a.publishUpgradeBatch))
+	mux.Handle("PUT /api/v1/runners/{id}/labels", a.can(perm.RunnersAdmin, a.setRunnerLabels)) // ADR-0041 §3
+	mux.Handle("PUT /api/v1/runners/{id}/tier", a.can(perm.RunnersAdmin, a.setRunnerTier))     // ADR-0048 §1
+	mux.Handle("PUT /api/v1/flows/{name}", a.can(perm.FlowsWrite, a.deployFlow))
+	mux.Handle("GET /api/v1/flows", a.can(perm.FlowsRead, a.listFlows))
+	mux.Handle("GET /api/v1/flows/{name}", a.can(perm.FlowsRead, a.getFlow))
+	mux.Handle("GET /api/v1/flows/{name}/graph", a.can(perm.FlowsRead, a.getFlowGraph))
+	mux.Handle("POST /api/v1/flows/review", a.can(perm.FlowsRead, a.reviewFlow))             // ADR-0042 §7
+	mux.Handle("GET /api/v1/flows/{name}/review", a.can(perm.FlowsRead, a.reviewStoredFlow)) // ADR-0042 §7
+	mux.Handle("GET /api/v1/review-checks", a.can(perm.FlowsRead, a.listReviewChecks))
+	// Authoring and PROMOTING are separate privileges — most of the value of
+	// having roles at all (ADR-0054 §1).
+	mux.Handle("POST /api/v1/flows/{name}/versions/{version}/publish", a.can(perm.FlowsPublish, a.publishFlow))
+	mux.Handle("POST /api/v1/flows/{name}/execute", a.can(perm.ExecRun, a.executeFlow))
+	mux.Handle("PUT /api/v1/flows/{name}/schedule", a.can(perm.FlowsWrite, a.putSchedule))
+	mux.Handle("GET /api/v1/flows/{name}/schedule", a.can(perm.FlowsRead, a.getSchedule))
+	mux.Handle("DELETE /api/v1/flows/{name}/schedule", a.can(perm.FlowsWrite, a.deleteSchedule))
+	mux.Handle("GET /api/v1/schedules", a.can(perm.FlowsRead, a.listSchedules))
+	mux.Handle("PUT /api/v1/webhooks/{name}", a.can(perm.FlowsWrite, a.putWebhook))
+	mux.Handle("GET /api/v1/webhooks", a.can(perm.FlowsRead, a.listWebhooks))
+	mux.Handle("DELETE /api/v1/webhooks/{name}", a.can(perm.FlowsWrite, a.deleteWebhook))
 	mux.Handle("GET /api/v1/webhooks/sync", a.runner(a.syncWebhooks))
-	mux.Handle("GET /api/v1/tasks", a.admin(a.listTasks))
-	mux.Handle("GET /api/v1/executions", a.admin(a.listDirectExecutions))
-	mux.Handle("GET /api/v1/usage", a.admin(a.usageReport))              // M6d
-	mux.Handle("GET /api/v1/usage/events", a.admin(a.usageEventsExport)) // M6d export pull
-	mux.Handle("GET /api/v1/tasks/{id}", a.admin(a.getTask))
-	mux.Handle("GET /api/v1/me", a.admin(a.me))
+	mux.Handle("GET /api/v1/tasks", a.can(perm.ExecRead, a.listTasks))
+	mux.Handle("GET /api/v1/executions", a.can(perm.ExecRead, a.listDirectExecutions))
+	mux.Handle("GET /api/v1/usage", a.can(perm.ExecRead, a.usageReport))              // M6d
+	mux.Handle("GET /api/v1/usage/events", a.can(perm.ExecRead, a.usageEventsExport)) // M6d export pull
+	mux.Handle("GET /api/v1/tasks/{id}", a.can(perm.ExecRead, a.getTask))
+	// /me needs no permission beyond being authenticated: it is how a caller
+	// discovers what it may do, so gating it on a permission would make the
+	// answer unreachable exactly when it is most needed.
+	mux.Handle("GET /api/v1/me", a.authenticated(a.me))
 
-	// Secrets (admin manages; runners resolve). Absent without a KEK.
+	// User administration (ADR-0054). Grants are who MAY log in; users is who
+	// HAS. Both are users:admin, which no role but admin carries.
+	mux.Handle("GET /api/v1/users", a.can(perm.UsersAdmin, a.listUsers))
+	mux.Handle("GET /api/v1/grants", a.can(perm.UsersAdmin, a.listGrants))
+	mux.Handle("PUT /api/v1/grants", a.can(perm.UsersAdmin, a.putGrant))
+	mux.Handle("DELETE /api/v1/grants/{id}", a.can(perm.UsersAdmin, a.deleteGrant))
+
+	// Secrets (secrets:write manages; runners resolve). Absent without a KEK.
 	if opts.Secrets != nil {
-		mux.Handle("PUT /api/v1/secrets/{name}", a.admin(a.putSecret))
-		mux.Handle("GET /api/v1/secrets", a.admin(a.listSecrets))
-		mux.Handle("DELETE /api/v1/secrets/{name}", a.admin(a.deleteSecret))
-		mux.Handle("POST /api/v1/keys/rotate", a.admin(a.rotateKEK))
+		mux.Handle("PUT /api/v1/secrets/{name}", a.can(perm.SecretsWrite, a.putSecret))
+		mux.Handle("GET /api/v1/secrets", a.can(perm.SecretsRead, a.listSecrets))
+		mux.Handle("DELETE /api/v1/secrets/{name}", a.can(perm.SecretsWrite, a.deleteSecret))
+		mux.Handle("POST /api/v1/keys/rotate", a.can(perm.SecretsWrite, a.rotateKEK))
 		mux.Handle("POST /api/v1/secrets/resolve", a.runner(a.resolveSecrets))
 	}
 
@@ -234,26 +251,26 @@ func Handler(st *store.Store, opts Options) (http.Handler, error) {
 	// the runner realm resolves the ones its task references. Metadata
 	// only — a connection carries secret REFERENCES, never values, so
 	// this route serves documents and decrypts nothing.
-	mux.Handle("PUT /api/v1/connections/{name}", a.admin(a.putConnection))
-	mux.Handle("GET /api/v1/connections", a.admin(a.listConnections))
-	mux.Handle("GET /api/v1/connections/{name}", a.admin(a.getConnection))
-	mux.Handle("DELETE /api/v1/connections/{name}", a.admin(a.deleteConnection))
+	mux.Handle("PUT /api/v1/connections/{name}", a.can(perm.FlowsWrite, a.putConnection))
+	mux.Handle("GET /api/v1/connections", a.can(perm.FlowsRead, a.listConnections))
+	mux.Handle("GET /api/v1/connections/{name}", a.can(perm.FlowsRead, a.getConnection))
+	mux.Handle("DELETE /api/v1/connections/{name}", a.can(perm.FlowsWrite, a.deleteConnection))
 	mux.Handle("POST /api/v1/connections/resolve", a.runner(a.resolveConnections))
 	// One-round-trip task bootstrap: connections + every secret needed,
 	// including those the connections themselves reference (ADR-0035 §3).
 	mux.Handle("POST /api/v1/task-config/resolve", a.runner(a.resolveTaskConfig))
 
-	// Connector registry: publishing is admin-only; resolve/fetch and
-	// the trusted-key list serve runners too (their verification path).
-	mux.Handle("POST /api/v1/publisher-keys", a.admin(a.addPublisherKey))
-	mux.Handle("GET /api/v1/publisher-keys", a.adminOrRunner(a.listPublisherKeys))
-	mux.Handle("DELETE /api/v1/publisher-keys/{id}", a.admin(a.revokePublisherKey))
-	mux.Handle("PUT /api/v1/connectors/{name}/versions/{version}", a.admin(a.uploadConnector))
-	mux.Handle("GET /api/v1/connectors", a.admin(a.listConnectors))
-	mux.Handle("GET /api/v1/connectors/{name}/versions", a.admin(a.listConnectorVersions))              // M6e
-	mux.Handle("POST /api/v1/connectors/{name}/versions/{version}/yank", a.admin(a.setConnectorYanked)) // M6e
-	mux.Handle("GET /api/v1/connectors/{name}/resolve", a.adminOrRunner(a.resolveConnector))
-	mux.Handle("GET /api/v1/connectors/{name}/versions/{version}/artifact", a.adminOrRunner(a.downloadConnector))
+	// Connector registry: publishing needs connectors:publish; resolve/fetch
+	// and the trusted-key list serve runners too (their verification path).
+	mux.Handle("POST /api/v1/publisher-keys", a.can(perm.ConnectorsPublish, a.addPublisherKey))
+	mux.Handle("GET /api/v1/publisher-keys", a.canOrRunner(perm.ConnectorsRead, a.listPublisherKeys))
+	mux.Handle("DELETE /api/v1/publisher-keys/{id}", a.can(perm.ConnectorsPublish, a.revokePublisherKey))
+	mux.Handle("PUT /api/v1/connectors/{name}/versions/{version}", a.can(perm.ConnectorsPublish, a.uploadConnector))
+	mux.Handle("GET /api/v1/connectors", a.can(perm.ConnectorsRead, a.listConnectors))
+	mux.Handle("GET /api/v1/connectors/{name}/versions", a.can(perm.ConnectorsRead, a.listConnectorVersions))                 // M6e
+	mux.Handle("POST /api/v1/connectors/{name}/versions/{version}/yank", a.can(perm.ConnectorsPublish, a.setConnectorYanked)) // M6e
+	mux.Handle("GET /api/v1/connectors/{name}/resolve", a.canOrRunner(perm.ConnectorsRead, a.resolveConnector))
+	mux.Handle("GET /api/v1/connectors/{name}/versions/{version}/artifact", a.canOrRunner(perm.ConnectorsRead, a.downloadConnector))
 
 	// Dashboard browser login.
 	if opts.OIDCFlow != nil {
@@ -272,6 +289,11 @@ func Handler(st *store.Store, opts Options) (http.Handler, error) {
 	// fleet would need a human in the loop every day (ADR-0044).
 	mux.Handle("POST /api/v1/runners/certificate", a.runner(a.renewCertificate))
 	mux.Handle("POST /api/v1/lease", a.runner(a.lease))
+	// The non-queue capability (ADR-0055 §3): webhook, direct and synchronous
+	// executions have no lease to carry a grant, so they ask for one against a
+	// flow document the hub already holds. Every queued task's grant comes
+	// from /lease instead, issued in the claim transaction.
+	mux.Handle("POST /api/v1/task-grants", a.runner(a.issueTaskGrant))
 	mux.Handle("POST /api/v1/tasks/{id}/heartbeat", a.runner(a.heartbeat))
 	mux.Handle("POST /api/v1/tasks/{id}/complete", a.runner(a.complete))
 	mux.Handle("POST /api/v1/tasks/{id}/fail", a.runner(a.fail))
@@ -550,7 +572,7 @@ func (a *api) getFlow(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"flow": f, "document": json.RawMessage(doc)})
+	writeJSON(w, http.StatusOK, map[string]any{"flow": f, "document": doc})
 }
 
 // flowVersionParam resolves the ?version= selector: absent = published (0),
@@ -785,9 +807,15 @@ func (a *api) lease(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if t != nil {
+			// The grant rides as a SIBLING of the task, not inside it
+			// (ADR-0055 §1). store.Task is serialised by several other reads —
+			// GetTask, the task list, the dashboard — and a plaintext
+			// capability inside it would reach every one of them. It is
+			// returned here once and never again.
 			writeJSON(w, http.StatusOK, map[string]any{
 				"task":              t,
 				"lease_ttl_seconds": int(a.opts.LeaseTTL.Seconds()),
+				"grant":             t.Grant,
 			})
 			return
 		}

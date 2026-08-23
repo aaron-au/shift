@@ -197,7 +197,10 @@ func startRunnerCapture(t *testing.T, hubURL, bin, name, listen string, buf *syn
 
 	cmd := exec.CommandContext(t.Context(), filepath.Join(bin, "runnerd"), //nolint:gosec // G204: binary we just built
 		"-hub", hubURL, "-listen", listen, "-connector-dir", bin, "-name", name)
-	cmd.Env = append(os.Environ(), "SHIFT_HUB_REG_TOKEN="+tok.Token)
+	// See startRunner: the loopback origins these scenarios use need the
+	// deployment's local-egress grant, and the runner's environment is the
+	// only place it can come from.
+	cmd.Env = append(os.Environ(), "SHIFT_HUB_REG_TOKEN="+tok.Token, "SHIFT_ALLOW_LOCAL_EGRESS=1")
 	sink := io.MultiWriter(buf, testWriter{t, name})
 	cmd.Stdout = sink
 	cmd.Stderr = sink

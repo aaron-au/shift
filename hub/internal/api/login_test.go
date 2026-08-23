@@ -37,6 +37,12 @@ func newLoginServer(t *testing.T) (*httptest.Server, *oidctest.IdP) {
 	}
 
 	idp := oidctest.New(t, "shift-hub")
+	// The browser flow's happy path needs an identity this hub admits
+	// (ADR-0054): a verified token alone is no longer a login. Granted by
+	// verified email so the login tests read as an operator would set them up.
+	if _, err := st.PutGrant(t.Context(), idp.Issuer(), store.GrantEmail, "aaron@example.com", "admin", "test"); err != nil {
+		t.Fatal(err)
+	}
 	// Unstarted: the listener (hence the callback URL) exists before the
 	// handler that needs it.
 	srv := httptest.NewUnstartedServer(nil)
@@ -244,7 +250,16 @@ func TestLoginFlowRejectsTokenResponseWithoutIDToken(t *testing.T) {
 // a human by verified email, an unverified-email human by user id, and a
 // runner by runner id. Attribution is the whole point of the log.
 func TestAuditActorPerRealm(t *testing.T) {
-	srv, idp, _ := newOIDCServer(t)
+	srv, idp, st := newOIDCServer(t)
+
+	// Both identities need a grant now (ADR-0054) — being verified by the IdP
+	// no longer admits anyone. Granted by SUBJECT, because the second one's
+	// email is deliberately unverified and so matches no email grant.
+	for _, sub := range []string{"u-verified", "u-unverified"} {
+		if _, err := st.PutGrant(t.Context(), idp.Issuer(), store.GrantSubject, sub, "admin", "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	verified := idp.Mint(t, oidctest.Claims{
 		Subject: "u-verified", Email: "aaron@example.com", EmailVerified: true, Name: "Aaron",
@@ -271,8 +286,16 @@ func TestAuditActorPerRealm(t *testing.T) {
 	if c := call(t, "PUT", srv.URL+"/api/v1/secrets/api_key", adminToken, `{"value":"v"}`, nil); c != 201 {
 		t.Fatalf("put secret = %d", c)
 	}
+	// Resolution needs a task grant (ADR-0055), and a grant needs a stored
+	// flow that references the secret.
+	deployDraft(t, srv, "keyed", secretFlow("keyed", "api_key"))
 	secret := registerRunner(t, srv.URL, "actor-runner")
-	if c := call(t, "POST", srv.URL+"/api/v1/secrets/resolve", secret, `{"names":["api_key"]}`, nil); c != 200 {
+	grant, gc := directGrant(t, srv, secret, "keyed", nil, []string{"api_key"})
+	if gc != 201 {
+		t.Fatalf("task-grant = %d", gc)
+	}
+	if c := callGrant(t, "POST", srv.URL+"/api/v1/secrets/resolve", secret, grant,
+		`{"names":["api_key"]}`, nil); c != 200 {
 		t.Fatalf("resolve secret = %d", c)
 	}
 

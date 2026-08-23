@@ -270,7 +270,14 @@ func TestResolveConnectionsIsRunnerRealm(t *testing.T) {
 	if code := putConnection(t, srv, "prod-sftp", sftpConnection); code != 201 {
 		t.Fatal("setup: put connection")
 	}
+	// The route also needs a task grant now (ADR-0055), and a grant only
+	// exists for references a stored flow carries — so the flow comes first.
+	deployDraft(t, srv, "conn-flow", connectionFlow("conn-flow", "prod-sftp"))
 	secret := registerRunner(t, srv.URL, "conn-runner")
+	grant, code := directGrant(t, srv, secret, "conn-flow", []string{"prod-sftp"}, nil)
+	if code != 201 {
+		t.Fatalf("setup: task-grant = %d", code)
+	}
 
 	var out struct {
 		Connections map[string]struct {
@@ -278,7 +285,7 @@ func TestResolveConnectionsIsRunnerRealm(t *testing.T) {
 			Config    json.RawMessage `json:"config"`
 		} `json:"connections"`
 	}
-	if code := call(t, "POST", srv.URL+"/api/v1/connections/resolve", secret,
+	if code := callGrant(t, "POST", srv.URL+"/api/v1/connections/resolve", secret, grant,
 		`{"names":["prod-sftp"]}`, &out); code != 200 {
 		t.Fatalf("resolve = %d, want 200", code)
 	}
@@ -288,12 +295,35 @@ func TestResolveConnectionsIsRunnerRealm(t *testing.T) {
 	}
 
 	// An unknown name is an error, not a silent omission: a runner that
-	// merged an empty config would connect somewhere unintended.
-	if code := call(t, "POST", srv.URL+"/api/v1/connections/resolve", secret,
-		`{"names":["prod-sftp","ghost"]}`, nil); code != 404 {
-		t.Fatalf("resolve with an unknown name = %d, want 404", code)
+	// merged an empty config would connect somewhere unintended. It is
+	// refused at the GRANT now — a name no stored flow references cannot be
+	// asked for at all — which is the same property enforced one step earlier.
+	if _, code := directGrant(t, srv, secret, "conn-flow", []string{"prod-sftp", "ghost"}, nil); code != 403 {
+		t.Fatalf("grant naming an unknown connection = %d, want 403", code)
 	}
 
+	// A connection that WAS referenced when the grant was issued and has since
+	// been deleted still reaches the resolve handler, and must 404 rather than
+	// come back as a silent omission. The draft flow is unpublished, so the
+	// in-use guard does not block the delete.
+	if code := putConnection(t, srv, "vanishing", sftpConnection); code != 201 {
+		t.Fatal("setup: put vanishing connection")
+	}
+	deployDraft(t, srv, "vanish-flow", connectionFlow("vanish-flow", "vanishing"))
+	vanishGrant, code := directGrant(t, srv, secret, "vanish-flow", []string{"vanishing"}, nil)
+	if code != 201 {
+		t.Fatalf("setup: vanishing grant = %d", code)
+	}
+	if code := call(t, "DELETE", srv.URL+"/api/v1/connections/vanishing", adminToken, "", nil); code != 204 {
+		t.Fatalf("setup: delete vanishing = %d", code)
+	}
+	if code := callGrant(t, "POST", srv.URL+"/api/v1/connections/resolve", secret, vanishGrant,
+		`{"names":["vanishing"]}`, nil); code != 404 {
+		t.Fatalf("resolve of a granted-but-deleted connection = %d, want 404", code)
+	}
+
+	// The request-shape checks run BEFORE the grant is consumed, so a
+	// malformed request never costs a runner its one use.
 	for _, body := range []string{`{"names":[]}`, `{"names":` + manyNames(101) + `}`} {
 		if code := call(t, "POST", srv.URL+"/api/v1/connections/resolve", secret, body, nil); code != 400 {
 			t.Errorf("resolve %s = %d, want 400", body[:20], code)
@@ -348,7 +378,12 @@ func TestResolveTaskConfigReturnsConnectionsAndTheirSecrets(t *testing.T) {
 		`{"connector":"sftp","config":{"host":"h","password":{"$secret":"sftp-pw"}}}`); code != 201 {
 		t.Fatal("setup: put connection")
 	}
+	deployDraft(t, srv, "tc-flow", connectionFlow("tc-flow", "prod-sftp"))
 	secret := registerRunner(t, srv.URL, "tc-runner")
+	grant, code := directGrant(t, srv, secret, "tc-flow", []string{"prod-sftp"}, nil)
+	if code != 201 {
+		t.Fatalf("setup: task-grant = %d", code)
+	}
 
 	var out struct {
 		Connections map[string]struct {
@@ -357,7 +392,7 @@ func TestResolveTaskConfigReturnsConnectionsAndTheirSecrets(t *testing.T) {
 		} `json:"connections"`
 		Secrets map[string]string `json:"secrets"`
 	}
-	if code := call(t, "POST", srv.URL+"/api/v1/task-config/resolve", secret,
+	if code := callGrant(t, "POST", srv.URL+"/api/v1/task-config/resolve", secret, grant,
 		`{"connections":["prod-sftp"],"secrets":[]}`, &out); code != 200 {
 		t.Fatalf("resolve = %d, want 200", code)
 	}
@@ -373,19 +408,54 @@ func TestResolveTaskConfigReturnsConnectionsAndTheirSecrets(t *testing.T) {
 	}
 }
 
+// A name the hub cannot serve is an error, not a silent omission — a runner
+// that merged an empty config would connect somewhere unintended.
+//
+// Since ADR-0055 a name no stored flow references cannot be asked for at all,
+// so "unknown" is now reached only by deleting the thing between the grant and
+// the resolve. That is the state this guards: it is exactly what a credential
+// rotation or a tidy-up does mid-flight.
 func TestResolveTaskConfigRejectsUnknownNames(t *testing.T) {
 	if testing.Short() {
 		t.Skip("needs postgres")
 	}
 	srv := secretsServer(t)
-	secret := registerRunner(t, srv.URL, "tc-runner2")
-	if code := call(t, "POST", srv.URL+"/api/v1/task-config/resolve", secret,
-		`{"connections":["ghost"],"secrets":[]}`, nil); code != 404 {
-		t.Errorf("unknown connection = %d, want 404", code)
+	if code := call(t, "PUT", srv.URL+"/api/v1/secrets/doomed", adminToken, `{"value":"v"}`, nil); code != 201 {
+		t.Fatal("setup: put secret")
 	}
-	if code := call(t, "POST", srv.URL+"/api/v1/task-config/resolve", secret,
-		`{"connections":[],"secrets":["ghost"]}`, nil); code != 404 {
-		t.Errorf("unknown secret = %d, want 404", code)
+	if code := putConnection(t, srv, "doomed-conn", sftpConnection); code != 201 {
+		t.Fatal("setup: put connection")
+	}
+	deployDraft(t, srv, "doomed-flow", connectionFlow("doomed-flow", "doomed-conn"))
+	deployDraft(t, srv, "doomed-secret-flow", secretFlow("doomed-secret-flow", "doomed"))
+	secret := registerRunner(t, srv.URL, "tc-runner2")
+
+	connGrant, code := directGrant(t, srv, secret, "doomed-flow", []string{"doomed-conn"}, nil)
+	if code != 201 {
+		t.Fatalf("setup: connection grant = %d", code)
+	}
+	secretGrant, code := directGrant(t, srv, secret, "doomed-secret-flow", nil, []string{"doomed"})
+	if code != 201 {
+		t.Fatalf("setup: secret grant = %d", code)
+	}
+	if code := call(t, "DELETE", srv.URL+"/api/v1/connections/doomed-conn", adminToken, "", nil); code != 204 {
+		t.Fatalf("setup: delete connection = %d", code)
+	}
+	if code := call(t, "DELETE", srv.URL+"/api/v1/secrets/doomed", adminToken, "", nil); code != 204 {
+		t.Fatalf("setup: delete secret = %d", code)
+	}
+
+	if code := callGrant(t, "POST", srv.URL+"/api/v1/task-config/resolve", secret, connGrant,
+		`{"connections":["doomed-conn"],"secrets":[]}`, nil); code != 404 {
+		t.Errorf("deleted connection = %d, want 404", code)
+	}
+	if code := callGrant(t, "POST", srv.URL+"/api/v1/task-config/resolve", secret, secretGrant,
+		`{"connections":[],"secrets":["doomed"]}`, nil); code != 404 {
+		t.Errorf("deleted secret = %d, want 404", code)
+	}
+	// A name no stored flow references never gets a grant in the first place.
+	if _, code := directGrant(t, srv, secret, "doomed-flow", []string{"ghost"}, nil); code != 403 {
+		t.Errorf("grant for an unreferenced connection = %d, want 403", code)
 	}
 	if code := call(t, "POST", srv.URL+"/api/v1/task-config/resolve", "",
 		`{"connections":[],"secrets":[]}`, nil); code != 401 {
@@ -394,13 +464,22 @@ func TestResolveTaskConfigRejectsUnknownNames(t *testing.T) {
 }
 
 // An empty request is legitimate — a flow with neither — and must not error.
+// It still needs a grant: "I am asking for nothing" is not a reason to skip
+// proving which work is asking.
 func TestResolveTaskConfigEmptyRequest(t *testing.T) {
 	if testing.Short() {
 		t.Skip("needs postgres")
 	}
 	srv := secretsServer(t)
+	deployDraft(t, srv, "bare", `{"name":"bare",
+	  "source":{"connector":"gen","action":"gen","config":{"records":1}},
+	  "sink":{"connector":"gen","action":"discard"}}`)
 	secret := registerRunner(t, srv.URL, "tc-runner3")
-	if code := call(t, "POST", srv.URL+"/api/v1/task-config/resolve", secret,
+	grant, code := directGrant(t, srv, secret, "bare", nil, nil)
+	if code != 201 {
+		t.Fatalf("setup: task-grant = %d", code)
+	}
+	if code := callGrant(t, "POST", srv.URL+"/api/v1/task-config/resolve", secret, grant,
 		`{"connections":[],"secrets":[]}`, nil); code != 200 {
 		t.Fatalf("empty resolve = %d, want 200", code)
 	}

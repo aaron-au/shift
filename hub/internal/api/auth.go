@@ -7,13 +7,17 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/aaron-au/shift/hub/internal/oidcauth"
+	"github.com/aaron-au/shift/hub/internal/perm"
 	"github.com/aaron-au/shift/hub/internal/pki"
 	"github.com/aaron-au/shift/hub/internal/ratelimit"
 	"github.com/aaron-au/shift/hub/internal/store"
+	"github.com/aaron-au/shift/pkg/shiftlog"
 )
 
 // identity is the authenticated principal attached to a request.
@@ -67,10 +71,13 @@ func adminCredential(r *http.Request) string {
 	return ""
 }
 
-// admin authenticates the human realm: the break-glass token when
-// configured, else an OIDC token (header or session cookie) with JIT
-// user provisioning. Viewers may only read.
-func (a *api) admin(next http.HandlerFunc) http.Handler {
+// can authenticates the human realm and requires ONE permission (ADR-0054).
+//
+// It replaced `admin`, whose only distinction was that a viewer could not use
+// a non-GET method — which made rotating the KEK and listing flows the same
+// privilege. Every route names what it needs, so the answer to "who can do
+// this?" is on the route.
+func (a *api) can(need perm.P, next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id, ok := a.authenticateAdmin(r)
 		if !ok {
@@ -81,8 +88,11 @@ func (a *api) admin(next http.HandlerFunc) http.Handler {
 			writeErr(w, http.StatusUnauthorized, errUnauthorized)
 			return
 		}
-		if id.role != "admin" && r.Method != http.MethodGet {
-			writeErr(w, http.StatusForbidden, fmt.Errorf("role %q may not modify", id.role))
+		if !id.allows(need) {
+			// Naming the permission is deliberate, and is not an oracle: the
+			// caller is already authenticated, and an operator who cannot see
+			// WHICH permission they lack cannot ask for the right one.
+			writeErr(w, http.StatusForbidden, fmt.Errorf("role %q lacks %s", id.role, need))
 			return
 		}
 		if !a.opts.RateLimit.Allow("admin", rlKey(id)) {
@@ -91,6 +101,36 @@ func (a *api) admin(next http.HandlerFunc) http.Handler {
 		}
 		next(w, r.WithContext(withIdentity(r.Context(), id)))
 	})
+}
+
+// authenticated admits any authenticated human identity and requires no
+// permission. It exists for /me — how a caller discovers what it may do —
+// and nothing else should use it.
+func (a *api) authenticated(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, ok := a.authenticateAdmin(r)
+		if !ok {
+			writeErr(w, http.StatusUnauthorized, errUnauthorized)
+			return
+		}
+		if !a.opts.RateLimit.Allow("admin", rlKey(id)) {
+			ratelimit.Reject(w)
+			return
+		}
+		next(w, r.WithContext(withIdentity(r.Context(), id)))
+	})
+}
+
+// allows reports whether the identity carries a permission.
+//
+// The break-glass token carries every permission. It is the recovery path, it
+// is configured by whoever runs the hub, and a break-glass credential that
+// cannot recover the deployment is not one.
+func (id identity) allows(need perm.P) bool {
+	if id.kind == "breakglass" {
+		return true
+	}
+	return perm.Has(id.role, need)
 }
 
 // rlKey is the rate-limit key for an authenticated identity (ADR-0021).
@@ -127,11 +167,7 @@ func (a *api) authenticateAdmin(r *http.Request) (identity, bool) {
 		if err != nil {
 			return identity{}, false
 		}
-		email := ""
-		if oid.EmailVerified {
-			email = oid.Email
-		}
-		u, err := a.st.UpsertUserByOIDC(r.Context(), oid.Issuer, oid.Subject, email, oid.Name)
+		u, err := a.admitOIDC(r, oid)
 		if err != nil {
 			return identity{}, false
 		}
@@ -140,9 +176,45 @@ func (a *api) authenticateAdmin(r *http.Request) (identity, bool) {
 	return identity{}, false
 }
 
-// adminOrRunner admits either realm (runner first — its lookup is a
-// hash probe; the admin path may hit the IdP).
-func (a *api) adminOrRunner(next http.HandlerFunc) http.Handler {
+// admitOIDC turns a VERIFIED token into a provisioned user, or refuses
+// (ADR-0054 §2).
+//
+// The refusal is the point. This used to be a straight JIT upsert at the
+// users.role column default of 'admin', so any identity the IdP would verify
+// became an administrator of the whole control plane. Now a grant has to admit
+// the identity first, and an identity nothing admits leaves no trace: no user
+// row is written, because a valid-but-unauthorized token is exactly what an
+// attacker with a tenant-wide IdP holds, and provisioning it would turn every
+// such request into a database write.
+func (a *api) admitOIDC(r *http.Request, oid oidcauth.Identity) (store.User, error) {
+	// An UNVERIFIED email is a claim about an address, not an identity —
+	// several IdPs emit whatever the user typed — so it is passed as empty
+	// and matches no email grant.
+	email := ""
+	if oid.EmailVerified {
+		email = oid.Email
+	}
+	g, err := a.st.ResolveGrant(r.Context(), oid.Issuer, oid.Subject, email, oid.Groups)
+	if err != nil {
+		if errors.Is(err, store.ErrNoGrant) {
+			// Logged, because this is the request an operator debugging a
+			// group mapping needs to see, and the one that says someone is
+			// probing a broadly-scoped IdP. Subject and issuer only — a log
+			// is not the place for a token or a group list.
+			slog.Info("refused a verified identity with no grant",
+				shiftlog.KeyEvent, "hub.auth.no_grant",
+				"issuer", oid.Issuer, "subject", oid.Subject)
+		}
+		return store.User{}, err
+	}
+	return a.st.UpsertUserForGrant(r.Context(), g, oid.Subject, email, oid.Name)
+}
+
+// canOrRunner admits either realm (runner first — its lookup is a hash probe;
+// the admin path may hit the IdP). A human caller needs the named permission;
+// a runner needs only to be a runner, because these are the routes its own
+// verification path depends on and it cannot ask a human for one.
+func (a *api) canOrRunner(need perm.P, next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id, account, err := a.authRunner(r)
 		if err == nil {
@@ -160,6 +232,10 @@ func (a *api) adminOrRunner(next http.HandlerFunc) http.Handler {
 		// error would deny an administrator whose own credential needs no
 		// database — including during the very outage they are investigating.
 		if adminID, ok := a.authenticateAdmin(r); ok {
+			if !adminID.allows(need) {
+				writeErr(w, http.StatusForbidden, fmt.Errorf("role %q lacks %s", adminID.role, need))
+				return
+			}
 			next(w, r.WithContext(withIdentity(r.Context(), adminID)))
 			return
 		}
@@ -299,12 +375,18 @@ func (a *api) callback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, errors.New("login failed"))
 		return
 	}
-	email := ""
-	if oid.EmailVerified {
-		email = oid.Email
-	}
-	if _, err := a.st.UpsertUserByOIDC(r.Context(), oid.Issuer, oid.Subject, email, oid.Name); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+	if _, err := a.admitOIDC(r, oid); err != nil {
+		if errors.Is(err, store.ErrNoGrant) {
+			// A browser login that no grant admits is told so plainly. This
+			// is the one place where being specific helps more than it leaks:
+			// the person is at a login page, has already proved who they are
+			// to the IdP, and the alternative is a redirect loop that looks
+			// like the hub is broken.
+			writeErr(w, http.StatusForbidden,
+				errors.New("this identity has no access to this hub; an administrator must grant it"))
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, errors.New("login failed"))
 		return
 	}
 	//nolint:gosec // G124: HttpOnly+SameSite set; Secure follows the site's external scheme (cookieSecure)
@@ -323,11 +405,20 @@ func (a *api) logout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusFound)
 }
 
-// me echoes the caller's identity (CLI/debug convenience).
+// me echoes the caller's identity and the permissions it carries.
+//
+// The permission list is what lets the dashboard and studio hide what the
+// caller cannot use, instead of discovering it as a 403 at the moment they
+// try (ADR-0054 §Consequences). It is derived, never stored.
 func (a *api) me(w http.ResponseWriter, r *http.Request) {
 	id := requestIdentity(r)
-	writeJSON(w, http.StatusOK, map[string]string{
+	perms := perm.Of(id.role)
+	if id.kind == "breakglass" {
+		perms = perm.All
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
 		"kind": id.kind, "id": id.id, "email": id.email, "role": id.role, "account": id.account,
+		"permissions": perms,
 	})
 }
 

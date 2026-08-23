@@ -110,20 +110,37 @@ func TestTenantIsolation(t *testing.T) {
 	}
 }
 
-func TestUpsertUserByOIDC(t *testing.T) {
+func TestUpsertUserForGrant(t *testing.T) {
 	s := open(t)
 	ctx := t.Context()
 
-	u1, err := s.UpsertUserByOIDC(ctx, "https://idp.example", "sub-123", "a@example.com", "Alice")
+	if _, err := s.PutGrant(ctx, "https://idp.example", store.GrantSubject, "sub-123", "developer", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutGrant(ctx, "https://other.example", store.GrantSubject, "sub-123", "developer", "test"); err != nil {
+		t.Fatal(err)
+	}
+	g := func(issuer string) store.Grant {
+		t.Helper()
+		got, err := s.ResolveGrant(ctx, issuer, "sub-123", "a@example.com", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	u1, err := s.UpsertUserForGrant(ctx, g("https://idp.example"), "sub-123", "a@example.com", "Alice")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u1.Role != "admin" || u1.AccountID != store.DefaultAccountID {
-		t.Fatalf("first login user = %+v", u1)
+	// The role comes from the GRANT, never a column default. That default was
+	// 'admin', and reading it was the whole vulnerability (ADR-0054).
+	if u1.Role != "developer" || u1.AccountID != store.DefaultAccountID {
+		t.Fatalf("first login user = %+v, want role developer in the default account", u1)
 	}
 
 	// Second login: same identity, refreshed profile, same id.
-	u2, err := s.UpsertUserByOIDC(ctx, "https://idp.example", "sub-123", "new@example.com", "Alice L")
+	u2, err := s.UpsertUserForGrant(ctx, g("https://idp.example"), "sub-123", "new@example.com", "Alice L")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +149,7 @@ func TestUpsertUserByOIDC(t *testing.T) {
 	}
 
 	// Same subject at a different issuer is a different user.
-	u3, err := s.UpsertUserByOIDC(ctx, "https://other.example", "sub-123", "a@example.com", "Alice")
+	u3, err := s.UpsertUserForGrant(ctx, g("https://other.example"), "sub-123", "a@example.com", "Alice")
 	if err != nil || u3.ID == u1.ID {
 		t.Fatalf("cross-issuer user = %+v, %v (must differ)", u3, err)
 	}

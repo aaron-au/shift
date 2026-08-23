@@ -10,39 +10,54 @@ import (
 	"github.com/aaron-au/shift/hub/internal/store"
 )
 
-// TestSetUserRole pins role administration: only the two known roles are
-// writable, the change is addressed by email within the caller's account, and
-// a later OIDC login preserves the new role instead of resetting it.
-func TestSetUserRole(t *testing.T) {
+// TestPutGrantRoleAdministration pins role administration through grants
+// (ADR-0054): only known roles are writable, a re-grant rewrites the role in
+// place rather than duplicating, and a login re-asserts the CURRENT grant —
+// so a demotion sticks and cannot be undone by logging in again.
+func TestPutGrantRoleAdministration(t *testing.T) {
 	s := open(t)
 	ctx := t.Context()
 
-	u, err := s.UpsertUserByOIDC(ctx, "https://idp.example", "sub-1", "aaron@example.com", "Aaron")
+	if _, err := s.PutGrant(ctx, "https://idp.example", store.GrantSubject, "sub-1", "superuser", "test"); err == nil {
+		t.Fatal("PutGrant accepted an unknown role")
+	} else if !strings.Contains(err.Error(), "superuser") {
+		t.Fatalf("unknown-role error = %v, want it to name the rejected role", err)
+	}
+
+	if _, err := s.PutGrant(ctx, "https://idp.example", store.GrantSubject, "sub-1", "admin", "test"); err != nil {
+		t.Fatal(err)
+	}
+	g, err := s.ResolveGrant(ctx, "https://idp.example", "sub-1", "aaron@example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := s.UpsertUserForGrant(ctx, g, "sub-1", "aaron@example.com", "Aaron")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if u.Role != "admin" {
-		t.Fatalf("JIT-provisioned role = %q, want admin (default)", u.Role)
+		t.Fatalf("role from an admin grant = %q, want admin", u.Role)
 	}
 
-	// An unrecognised role is rejected outright — no silent write.
-	if _, err := s.SetUserRole(ctx, "aaron@example.com", "superuser"); err == nil {
-		t.Fatal("SetUserRole accepted an unknown role")
-	} else if !strings.Contains(err.Error(), "superuser") {
-		t.Fatalf("unknown-role error = %v, want it to name the rejected role", err)
+	// Demote. The grant is rewritten in place, not duplicated.
+	if _, err := s.PutGrant(ctx, "https://idp.example", store.GrantSubject, "sub-1", "viewer", "test"); err != nil {
+		t.Fatal(err)
 	}
-	// An unknown email is ErrNotFound, not a no-op success.
-	if _, err := s.SetUserRole(ctx, "nobody@example.com", "viewer"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("SetUserRole(unknown email) = %v, want ErrNotFound", err)
+	gs, err := s.Grants(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gs) != 1 {
+		t.Fatalf("grants after re-granting the same facet = %d, want 1 (updated in place)", len(gs))
 	}
 
-	n, err := s.SetUserRole(ctx, "aaron@example.com", "viewer")
-	if err != nil || n != 1 {
-		t.Fatalf("SetUserRole = %d, %v (want 1 row)", n, err)
+	// Logging in again must NOT re-elevate: the role comes from the grant on
+	// every login, which is the property that makes the grant authoritative.
+	g, err = s.ResolveGrant(ctx, "https://idp.example", "sub-1", "aaron@example.com", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Re-login must not re-elevate: the JIT upsert refreshes profile fields
-	// only, never the role an operator set.
-	again, err := s.UpsertUserByOIDC(ctx, "https://idp.example", "sub-1", "aaron@example.com", "Aaron Lees")
+	again, err := s.UpsertUserForGrant(ctx, g, "sub-1", "aaron@example.com", "Aaron Lees")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,15 +67,11 @@ func TestSetUserRole(t *testing.T) {
 	if again.Name != "Aaron Lees" {
 		t.Fatalf("display name after re-login = %q, want the refreshed value", again.Name)
 	}
-	// Promotion back to admin works.
-	if _, err := s.SetUserRole(ctx, "aaron@example.com", "admin"); err != nil {
-		t.Fatal(err)
-	}
 }
 
-// TestSetUserRoleIsAccountScoped: an admin in one account cannot flip a role
-// in another, even knowing the email.
-func TestSetUserRoleIsAccountScoped(t *testing.T) {
+// TestGrantsAreAccountScoped: an admin in one account cannot see or delete a
+// grant in another, even knowing its id.
+func TestGrantsAreAccountScoped(t *testing.T) {
 	s := open(t)
 	ctxA := t.Context()
 
@@ -70,11 +81,19 @@ func TestSetUserRoleIsAccountScoped(t *testing.T) {
 	}
 	ctxB := store.WithAccount(ctxA, acctB)
 
-	if _, err := s.UpsertUserByOIDC(ctxA, "https://idp.example", "sub-a", "a@example.com", "A"); err != nil {
+	g, err := s.PutGrant(ctxA, "https://idp.example", store.GrantEmail, "a@example.com", "admin", "test")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SetUserRole(ctxB, "a@example.com", "viewer"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("cross-account SetUserRole = %v, want ErrNotFound", err)
+	if err := s.DeleteGrant(ctxB, g.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("cross-account DeleteGrant = %v, want ErrNotFound", err)
+	}
+	inB, err := s.Grants(ctxB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inB) != 0 {
+		t.Fatalf("account B sees %d of account A's grants, want 0", len(inB))
 	}
 }
 

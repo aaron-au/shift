@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"fmt"
 	"time"
 )
 
@@ -20,36 +19,36 @@ type User struct {
 	LastLogin *time.Time `json:"last_login_at,omitempty"`
 }
 
-// UpsertUserByOIDC provisions a user on first login (JIT) and refreshes
-// email/display name/last_login_at on every subsequent one. New users
-// join the context's account with the default role.
-func (s *Store) UpsertUserByOIDC(ctx context.Context, issuer, subject, email, name string) (User, error) {
-	var u User
-	err := s.pool.QueryRow(ctx,
-		`INSERT INTO users (id, account_id, issuer, subject, email, display_name, last_login_at)
-		 VALUES ($1,$2,$3,$4,$5,$6,now())
-		 ON CONFLICT (issuer, subject)
-		 DO UPDATE SET email = $5, display_name = $6, last_login_at = now()
-		 RETURNING id, account_id, issuer, subject, email, display_name, role, created_at, last_login_at`,
-		newUUID(), accountID(ctx), issuer, subject, email, name).Scan(
-		&u.ID, &u.AccountID, &u.Issuer, &u.Subject, &u.Email, &u.Name, &u.Role, &u.Created, &u.LastLogin)
-	return u, err
-}
+// User provisioning and role administration live in grants.go (ADR-0054).
+//
+// UpsertUserByOIDC and SetUserRole USED to live here, and both are gone.
+// UpsertUserByOIDC was the JIT-provisioning path that admitted any identity
+// the IdP would verify at the users.role column default of 'admin'; it is
+// replaced by ResolveGrant + UpsertUserForGrant, which write no row at all for
+// an identity no grant admits. SetUserRole is replaced by PutGrant: a role
+// edited on the user row would be silently overwritten by the grant at the
+// next login, so the grant is the only place a role is authored.
 
-// SetUserRole changes a user's role, addressed by email within the
-// context's account.
-func (s *Store) SetUserRole(ctx context.Context, email, role string) (int64, error) {
-	if role != "admin" && role != "viewer" {
-		return 0, fmt.Errorf("store: unknown role %q", role)
-	}
-	tag, err := s.pool.Exec(ctx,
-		`UPDATE users SET role = $3 WHERE account_id = $1 AND email = $2`,
-		accountID(ctx), email, role)
+// Users lists the account's provisioned identities, most recent login first.
+// It is the audit view — who has actually logged in — as distinct from
+// Grants, which is who MAY.
+func (s *Store) Users(ctx context.Context) ([]User, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT id, account_id, issuer, subject, email, display_name, role, created_at, last_login_at
+		   FROM users WHERE account_id = $1
+		  ORDER BY last_login_at DESC NULLS LAST`, accountID(ctx))
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	if tag.RowsAffected() == 0 {
-		return 0, ErrNotFound
+	defer rows.Close()
+	var out []User
+	for rows.Next() {
+		var u User
+		if err := rows.Scan(&u.ID, &u.AccountID, &u.Issuer, &u.Subject, &u.Email,
+			&u.Name, &u.Role, &u.Created, &u.LastLogin); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
 	}
-	return tag.RowsAffected(), nil
+	return out, rows.Err()
 }

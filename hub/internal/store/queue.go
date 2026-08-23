@@ -48,6 +48,16 @@ type Task struct {
 	Checkpoint          []byte `json:"checkpoint,omitempty"`
 	CheckpointConnector string `json:"checkpoint_connector,omitempty"`
 	CheckpointVersion   string `json:"checkpoint_version,omitempty"`
+
+	// Grant is the task-scoped secret capability issued with this lease
+	// (ADR-0055 §1). Set by Claim and by nothing else.
+	//
+	// `json:"-"` deliberately: the token is plaintext, returned once, and the
+	// lease response carries it as a SIBLING of the task rather than inside
+	// it. Every other place a Task is serialised — GetTask, Tasks, the
+	// dashboard — would otherwise be a route by which a live capability
+	// reached a reader who never held the lease.
+	Grant IssuedGrant `json:"-"`
 }
 
 // TaskAttempt is one lease of a task.
@@ -178,6 +188,7 @@ func (s *Store) Claim(ctx context.Context, runnerID string, leaseTTL time.Durati
 	// testOnly is the whole filter: true restricts a test runner to
 	// test-marked work; false leaves a production runner able to take either.
 	testOnly := tier == TierTest
+	var leaseExpires time.Time
 	err = tx.QueryRow(ctx,
 		`UPDATE tasks SET state = 'leased', leased_by = $1, attempt = attempt + 1,
 		        lease_expires_at = now() + make_interval(secs => $2), started_at = COALESCE(started_at, now())
@@ -189,11 +200,13 @@ func (s *Store) Claim(ctx context.Context, runnerID string, leaseTTL time.Durati
 		   LIMIT 1)
 		 RETURNING id, flow_name, flow_version, document,
 		           COALESCE(idempotency_key, ''), attempt, max_attempts, enqueued_at,
-		           checkpoint, COALESCE(checkpoint_connector, ''), COALESCE(checkpoint_version, ''), test`,
+		           checkpoint, COALESCE(checkpoint_connector, ''), COALESCE(checkpoint_version, ''), test,
+		           lease_expires_at`,
 		runnerID, leaseTTL.Seconds(), accountID(ctx), testOnly).Scan(
 		&t.ID, &t.FlowName, &t.FlowVersion, &t.Document,
 		&t.IdempotencyKey, &t.Attempt, &t.MaxAttempts, &t.Enqueued,
-		&t.Checkpoint, &t.CheckpointConnector, &t.CheckpointVersion, &t.Test)
+		&t.Checkpoint, &t.CheckpointConnector, &t.CheckpointVersion, &t.Test,
+		&leaseExpires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -203,6 +216,31 @@ func (s *Store) Claim(ctx context.Context, runnerID string, leaseTTL time.Durati
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO task_attempts (task_id, attempt, runner_id) VALUES ($1,$2,$3)`,
 		t.ID, t.Attempt, runnerID); err != nil {
+		return nil, err
+	}
+
+	// The task-scoped secret capability, in the SAME transaction as the lease
+	// (ADR-0055 §1). Not a follow-up write: a lease that committed without its
+	// grant would be work the runner can never resolve secrets for, and a
+	// grant that committed without its lease would be a capability with
+	// nothing justifying it. Neither state is reachable from here.
+	//
+	// It expires with the lease — read back from the RETURNING clause above
+	// rather than recomputed from a Go clock, so the two timestamps are the
+	// same timestamp.
+	secretNames, connNames, err := documentGrantScope(ctx, tx, accountID(ctx), t.Document)
+	if err != nil {
+		return nil, err
+	}
+	t.Grant, err = issueTaskGrant(ctx, tx, accountID(ctx), GrantScope{
+		RunnerID:    runnerID,
+		TaskID:      t.ID,
+		Attempt:     t.Attempt,
+		FlowName:    t.FlowName,
+		Secrets:     secretNames,
+		Connections: connNames,
+	}, leaseExpires)
+	if err != nil {
 		return nil, err
 	}
 	return t, tx.Commit(ctx)

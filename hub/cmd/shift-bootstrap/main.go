@@ -325,7 +325,11 @@ func (h *hubAPI) do(method, path string, body []byte, contentType string) (*http
 func (h *hubAPI) post(path string, v any, tolerateConflict bool) error {
 	var body []byte
 	if v != nil {
-		body, _ = json.Marshal(v)
+		var err error
+		body, err = json.Marshal(v)
+		if err != nil {
+			return fmt.Errorf("POST %s: encoding the request: %w", path, err)
+		}
 	}
 	resp, err := h.do(http.MethodPost, path, body, "application/json")
 	if err != nil {
@@ -342,7 +346,10 @@ func (h *hubAPI) post(path string, v any, tolerateConflict bool) error {
 }
 
 func (h *hubAPI) postInto(path string, v, out any) error {
-	body, _ := json.Marshal(v)
+	body, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("POST %s: encoding the request: %w", path, err)
+	}
 	resp, err := h.do(http.MethodPost, path, body, "application/json")
 	if err != nil {
 		return err

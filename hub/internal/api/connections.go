@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 
@@ -152,6 +153,11 @@ func (a *api) deleteConnection(w http.ResponseWriter, r *http.Request) {
 // for the connections its task's flow references, merges each into the
 // node config, and resolves the secret references separately (ADR-0034
 // §4). Documents only — no decryption happens here.
+//
+// It still requires a task grant (ADR-0055). A connection document is not a
+// credential, but it names the hosts, accounts and secret references a tenant
+// integrates against — a complete map of the estate — and it is the shortest
+// path to knowing which secret names are worth asking for.
 func (a *api) resolveConnections(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Names []string `json:"names"`
@@ -162,6 +168,9 @@ func (a *api) resolveConnections(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.Names) == 0 || len(req.Names) > 100 {
 		writeErr(w, http.StatusBadRequest, errors.New("names must list 1-100 connections"))
+		return
+	}
+	if _, ok := a.consumeGrant(w, r, nil, req.Names); !ok {
 		return
 	}
 	conns, err := a.st.ConnectionsByName(r.Context(), req.Names)
@@ -297,6 +306,10 @@ func (a *api) resolveTaskConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("connections and secrets are limited to 100 each"))
 		return
 	}
+	granted, ok := a.consumeGrant(w, r, req.Secrets, req.Connections)
+	if !ok {
+		return
+	}
 
 	conns := map[string]store.Connection{}
 	if len(req.Connections) > 0 {
@@ -331,6 +344,23 @@ func (a *api) resolveTaskConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, n := range refs {
 			want[n] = true
+		}
+	}
+
+	// The folded-in names were never in the request, so the grant check above
+	// did not see them — but they are about to be DECRYPTED, so they get the
+	// same rule. The grant's authorized set was computed transitively at issue
+	// (store.documentGrantScope), so under normal operation every folded name
+	// is already in it; a name that is not means the connection changed
+	// between the claim and this call, and resolving it would hand back a
+	// secret this task was never authorized for.
+	for n := range want {
+		if !slices.Contains(granted.Secrets, n) {
+			_ = a.st.Audit(r.Context(), actor(r), "task_grant.denied", granted.TaskID, map[string]any{
+				"reason": "connection references a secret outside the grant", "name": n,
+			})
+			writeErrCode(w, http.StatusForbidden, "task_grant_denied", errGrantDenied)
+			return
 		}
 	}
 

@@ -82,7 +82,7 @@ func applyMemoryLimit(budget string) {
 
 func main() {
 	var (
-		listen        = flag.String("listen", envOr("SHIFT_LISTEN", "127.0.0.1:8340"), "API/dashboard address (loopback by default; auth arrives with hub identity in M4)")
+		listen        = flag.String("listen", envOr("SHIFT_LISTEN", "127.0.0.1:8340"), "API/dashboard address (loopback by default; a non-loopback bind REQUIRES -users)")
 		connectorDir  = flag.String("connector-dir", envOr("SHIFT_CONNECTOR_DIR", "bin"), "directory of shift-connector-* binaries")
 		memBudget     = flag.String("mem-budget", envOr("SHIFT_MEM_BUDGET", "1GiB"), "admission budget (ADR-0005)")
 		taskWatermark = flag.String("task-watermark", envOr("SHIFT_TASK_WATERMARK", "64MiB"), "per-task stateful-operator budget; spill beyond")
@@ -98,7 +98,7 @@ func main() {
 			"mTLS identity bundle directory (ADR-0044); set it to authenticate to the hub with a client certificate instead of a bearer secret")
 		connCache     = flag.String("connector-cache", envOr("SHIFT_CONNECTOR_CACHE", ""), "cache dir for registry-fetched connectors (default <spill-dir or temp>/shift-connectors)")
 		requireSigned = flag.Bool("require-signed", os.Getenv("SHIFT_REQUIRE_SIGNED") == "1", "refuse local connector binaries; registry-verified artifacts only")
-		users         = flag.String("users", os.Getenv("SHIFT_RUNNER_USERS"), "control-surface users \"user:bcrypt-hash:role;...\" (role: admin|operator|viewer); empty = open (loopback only)")
+		users         = flag.String("users", os.Getenv("SHIFT_RUNNER_USERS"), "control-surface users \"user:bcrypt-hash:role;...\" (role: admin|operator|viewer); empty = open, and then only a loopback -listen will start")
 		webhookRPS    = flag.Float64("rl-webhook-rps", envFloat("SHIFT_RUNNER_RL_WEBHOOK_RPS", 0), "per-{hook,IP} webhook ingress request/sec limit (0=off; M6c)")
 		taskTimeout   = flag.Duration("task-timeout", envDuration("SHIFT_RUNNER_TASK_TIMEOUT", service.DefaultTaskTimeout), "max execution time per task; <=0 takes the default. There is no off — an unbounded task holds its admission reservation forever. Set a very long duration to opt out deliberately")
 	)
@@ -127,6 +127,21 @@ func main() {
 		Level:     envOr("SHIFT_RUNNER_LOG_LEVEL", os.Getenv("SHIFT_LOG_LEVEL")),
 		Format:    os.Getenv("SHIFT_LOG_FORMAT"),
 	})
+	// Control-surface auth (ADR-0016), decided BEFORE anything with a side
+	// effect. This surface executes supplied flows, registers webhooks, starts
+	// benchmarks and serves ADR-0014 capture samples, so an off-host bind with
+	// no users is refused rather than warned about — a warning is something an
+	// operator reads after the incident.
+	//
+	// First, and not down beside the guard it configures, because hub
+	// registration burns a SINGLE-USE token (ADR-0009). Refusing after that
+	// would leave the operator unable to restart with the fix applied.
+	if err := controlAuthErr(*listen, *users != ""); err != nil {
+		slog.Error("refusing to start: the control API would be unauthenticated and reachable from other hosts",
+			shiftlog.KeyEvent, "runner.control.unauthenticated", "listen", *listen)
+		shiftlog.Fatalf("runnerd: %v", err)
+	}
+
 	// Env only — a flag would leak the token into process listings. The
 	// token is single-use: each runner instance gets its own (ADR-0009).
 	hubRegToken := os.Getenv("SHIFT_HUB_REG_TOKEN")
@@ -261,9 +276,8 @@ func main() {
 		close(loopDone)
 	}
 
-	// Control-surface auth (ADR-0016). Configured users → enforce; none →
-	// open (loopback dev). A non-loopback bind with no users is a foot-gun,
-	// so warn loudly.
+	// Build the guard. Whether one is REQUIRED was settled at start-up,
+	// before the hub token was spent.
 	guard := auth.NewGuard(nil)
 	if *users != "" {
 		basic, err := auth.NewBasic(*users)
@@ -271,9 +285,6 @@ func main() {
 			shiftlog.Fatalf("runnerd: %v", err) //nolint:gocritic // exitAfterDefer: startup-fatal; process exits and the OS reclaims resources — deferred loopCancel() is moot
 		}
 		guard = auth.NewGuard(basic)
-	} else if !strings.HasPrefix(*listen, "127.0.0.1:") && !strings.HasPrefix(*listen, "localhost:") {
-		slog.Warn("control API is UNAUTHENTICATED on a non-loopback address — set SHIFT_RUNNER_USERS",
-			shiftlog.KeyEvent, "runner.control.unauthenticated", "listen", *listen)
 	}
 
 	// Direct (push) executions never enter the hub queue; report their
@@ -300,11 +311,30 @@ func main() {
 	// A standalone runner gets a resolver with no fetch: a document that
 	// references a secret then fails with a clear error instead of handing
 	// the connector a reference object (ADR-0010, ADR-0035).
+	//
+	// These paths never enter the hub queue (ADR-0016), so they hold no lease
+	// and arrive with no grant. They ask the hub for one against the flow NAME
+	// on the document (ADR-0055 §3), and the hub issues it only for references
+	// that appear in a flow document it already holds under that name — so a
+	// document POSTed straight at this runner cannot name a secret no stored
+	// version of that flow references. Without that, the runner's own control
+	// API would be a secret-exfiltration API.
 	var taskFetch bind.Fetch
 	if client != nil {
-		taskFetch = bind.FetchFrom(client.ResolveTaskConfig, func(hc hubclient.Connection) bind.Connection {
-			return bind.Connection{Connector: hc.Connector, Config: hc.Config}
-		})
+		taskFetch = bind.FetchFrom(
+			func(ctx context.Context, g bind.Grant, flowName string, conns, secrets []string) (map[string]hubclient.Connection, map[string]string, error) {
+				grant := hubclient.TaskGrant(g)
+				if grant.ID == "" {
+					var err error
+					if grant, err = client.RequestTaskGrant(ctx, flowName, conns, secrets); err != nil {
+						return nil, nil, err
+					}
+				}
+				return client.ResolveTaskConfig(ctx, grant, conns, secrets)
+			},
+			func(hc hubclient.Connection) bind.Connection {
+				return bind.Connection{Connector: hc.Connector, Config: hc.Config}
+			})
 	}
 	binder := bind.New(taskFetch)
 
@@ -384,7 +414,10 @@ func main() {
 				return h.Parsed, true
 			},
 			Bind: func(ctx context.Context, doc *flowdoc.Document) (*flowdoc.Document, []string, error) {
-				return binder.Apply(ctx, doc)
+				// Gateway ingress is a push trigger like a webhook: no lease,
+				// so no grant to pass, and the binder's fetch asks the hub for
+				// one against the flow name (ADR-0055 §3).
+				return binder.Apply(ctx, bind.Grant{}, doc)
 			},
 			// Caller-facing async status (ADR-0042 §3). Present only with a
 			// hub: without one there is nowhere to record an accept, so the

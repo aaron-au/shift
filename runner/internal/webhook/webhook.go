@@ -1,8 +1,11 @@
 // Package webhook is the runner's in-memory registry of direct-execution
-// hooks (ADR-0016): name → flow document + optional per-hook token. In
-// stage 1 hooks are registered on the runner directly; a later stage syncs
-// them from the hub. The payload a hook carries stays entirely in the data
-// plane — it never reaches the hub.
+// hooks (ADR-0016): name → flow document + optional per-hook token.
+//
+// Hooks reach the registry two ways: registered directly on the runner (a
+// standalone runner, or a flow mounted from -flows-dir), or synced from the
+// hub, which is authoritative when it is attached — the sync REPLACES the
+// registry. The payload a hook carries stays entirely in the data plane; it
+// never reaches the hub.
 package webhook
 
 import (

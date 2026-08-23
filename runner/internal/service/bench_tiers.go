@@ -90,6 +90,7 @@ var benchTiers = []tier{
 // tierFlow builds a gen→ops→discard document with the given group
 // cardinality (drives aggregate state size / spill pressure).
 func tierFlow(name string, records, groups int64, ops []flow.Op) *flow.Document {
+	//nolint:errchkjson // every value here is an int64: this error cannot occur
 	cfg, _ := json.Marshal(map[string]any{"records": records, "groups": groups})
 	return &flow.Document{
 		Name:   name,

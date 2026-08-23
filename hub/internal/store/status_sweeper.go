@@ -37,6 +37,12 @@ func (s *Store) SweepStatus(ctx context.Context, interval, grace time.Duration, 
 			// for.
 			pass, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			n, err := s.SweepExecutionStatus(pass, grace)
+			// Task grants (ADR-0055 §4) prune on the SAME pass, for the same
+			// reasons: both tables hold short-lived, caller-facing rows that
+			// are dead on a timestamp, and deleting an already-dead row twice
+			// concurrently is wasted work rather than a correctness problem. A
+			// second ticker would be a second thing to configure and forget.
+			grants, gerr := s.SweepTaskGrants(pass, grace)
 			cancel()
 			switch {
 			case err != nil:
@@ -47,6 +53,13 @@ func (s *Store) SweepStatus(ctx context.Context, interval, grace time.Duration, 
 					"event", "hub.status_sweep.failed", "error", err)
 			case n > 0:
 				log.Info("execution status swept", "event", "hub.status_sweep.done", "rows", n)
+			}
+			switch {
+			case gerr != nil:
+				log.Warn("task grant sweep failed",
+					"event", "hub.grant_sweep.failed", "error", gerr)
+			case grants > 0:
+				log.Info("task grants swept", "event", "hub.grant_sweep.done", "rows", grants)
 			}
 		}
 	}

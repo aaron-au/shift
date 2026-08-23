@@ -73,6 +73,7 @@ func (s *Service) BenchHistory() []CapacityReport {
 // benchmarkFlow is the calibration pipeline: real gen connector source,
 // representative ops, real discard sink — the production path end to end.
 func benchmarkFlow(records int64) *flow.Document {
+	//nolint:errchkjson // every value here is an int64: this error cannot occur
 	cfg, _ := json.Marshal(map[string]any{"records": records})
 	return &flow.Document{
 		Name:   "capacity-benchmark",
@@ -199,7 +200,8 @@ func (s *Service) awaitTask(id string, timeout time.Duration) (task.Task, error)
 			return t, nil
 		case task.StateFailed:
 			return task.Task{}, fmt.Errorf("service: benchmark task failed: %s", t.Error)
-		default:
+		case task.StateWaiting, task.StateRunning:
+			// Not terminal yet: fall through to the deadline check and poll again.
 		}
 		if time.Now().After(deadline) {
 			return task.Task{}, fmt.Errorf("service: benchmark task %s timed out", id)

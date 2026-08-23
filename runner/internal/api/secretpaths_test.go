@@ -28,7 +28,7 @@ const flowWithRef = `{"name":"f",
 // recordingBinder reports which secret names each path asked for.
 func recordingBinder(t *testing.T, got *[]string, mu *sync.Mutex) *bind.Binder {
 	t.Helper()
-	return bind.New(func(_ context.Context, _, names []string) (map[string]bind.Connection, map[string]string, error) {
+	return bind.New(func(_ context.Context, _ bind.Grant, _ string, _, names []string) (map[string]bind.Connection, map[string]string, error) {
 		mu.Lock()
 		*got = append(*got, names...)
 		mu.Unlock()
@@ -160,7 +160,7 @@ func TestDirectPathsResolveConnections(t *testing.T) {
 	h := Handler(newSvc(t), Options{
 		RunnerName: "r", Version: "0", Started: time.Now(),
 		Guard: auth.NewGuard(nil), Hooks: webhook.NewRegistry(),
-		Binder: bind.New(func(_ context.Context, conns, _ []string) (map[string]bind.Connection, map[string]string, error) {
+		Binder: bind.New(func(_ context.Context, _ bind.Grant, _ string, conns, _ []string) (map[string]bind.Connection, map[string]string, error) {
 			mu.Lock()
 			asked = append(asked, conns...)
 			mu.Unlock()

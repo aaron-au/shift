@@ -2,7 +2,6 @@ package gwclient
 
 import (
 	"encoding/json"
-	"io"
 	"log/slog"
 	"strings"
 	"testing"
@@ -229,7 +228,7 @@ func TestProblemEnvelopeShape(t *testing.T) {
 // discardLog silences the loop: these tests deliberately exercise failure
 // paths, and each one logs.
 func discardLog() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError + 1}))
+	return slog.New(slog.DiscardHandler)
 }
 
 func mustParse(t *testing.T, src string) *flowdoc.Document {

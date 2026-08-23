@@ -130,6 +130,10 @@ func (a *api) checkSecretRefs(r *http.Request, doc *flowdoc.Document) error {
 
 // resolveSecrets is the runner realm's decrypt path. Every resolved
 // name is audited; errors carry names only.
+//
+// It requires a task grant (ADR-0055). A valid runner credential says WHO is
+// asking; the grant says what that runner's current work references. Without
+// the second, a stolen credential read every secret in the tenant.
 func (a *api) resolveSecrets(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Names []string `json:"names"`
@@ -140,6 +144,11 @@ func (a *api) resolveSecrets(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.Names) == 0 || len(req.Names) > 100 {
 		writeErr(w, http.StatusBadRequest, errors.New("names must list 1-100 secrets"))
+		return
+	}
+	// After the body is read (the grant is checked against the names asked
+	// for) and before anything is decrypted.
+	if _, ok := a.consumeGrant(w, r, req.Names, nil); !ok {
 		return
 	}
 	values, err := a.opts.Secrets.Resolve(r.Context(), req.Names)

@@ -68,12 +68,20 @@ func main() {
 		oidcIssuer   = flag.String("oidc-issuer", os.Getenv("SHIFT_HUB_OIDC_ISSUER"), "OIDC issuer URL (enables the OIDC admin realm)")
 		oidcClientID = flag.String("oidc-client-id", os.Getenv("SHIFT_HUB_OIDC_CLIENT_ID"), "OIDC client id")
 		oidcRedirect = flag.String("oidc-redirect-url", os.Getenv("SHIFT_HUB_OIDC_REDIRECT_URL"), "dashboard login callback URL, e.g. https://hub.example:8400/auth/callback (enables browser login)")
-		kekFile      = flag.String("kek-file", os.Getenv("SHIFT_HUB_KEK_FILE"), "active KEK file, 32 raw bytes (enables the secrets store)")
-		kekFilesOld  = flag.String("kek-files-old", os.Getenv("SHIFT_HUB_KEK_FILES_OLD"), "comma-separated retired KEK files still needed to unwrap")
+		// ADR-0054. The claim name is configurable because IdPs disagree and
+		// there is no standard; the bootstrap admin exists so a declarative
+		// deployment can seed its first grant without a long-lived break-glass
+		// token, and is inert once ANY grant exists.
+		oidcGroupsClaim = flag.String("oidc-groups-claim", envOr("SHIFT_HUB_OIDC_GROUPS_CLAIM", oidcauth.DefaultGroupsClaim),
+			"token claim carrying the caller's groups, for group-mapped access grants")
+		bootstrapAdmin = flag.String("bootstrap-admin", os.Getenv("SHIFT_HUB_BOOTSTRAP_ADMIN"),
+			`seed one admin grant when NO grant exists yet: an email, or "issuer|subject"`)
+		kekFile     = flag.String("kek-file", os.Getenv("SHIFT_HUB_KEK_FILE"), "active KEK file, 32 raw bytes (enables the secrets store)")
+		kekFilesOld = flag.String("kek-files-old", os.Getenv("SHIFT_HUB_KEK_FILES_OLD"), "comma-separated retired KEK files still needed to unwrap")
 
 		schedInterval = flag.Duration("sched-interval", envDuration("SHIFT_HUB_SCHED_INTERVAL", 5*time.Second), "scheduler poll interval")
 		statusSweep   = flag.Duration("status-sweep", envDuration("SHIFT_HUB_STATUS_SWEEP", 10*time.Minute),
-			"how often to prune read/expired async execution status (ADR-0042)")
+			"how often to prune read/expired async execution status (ADR-0042) and spent task grants (ADR-0055)")
 
 		connAllow = flag.String("connector-allow", os.Getenv("SHIFT_HUB_CONNECTOR_ALLOW"), "comma-separated connector allowlist (empty = all); cloud hubs restrict")
 		connDeny  = flag.String("connector-deny", os.Getenv("SHIFT_HUB_CONNECTOR_DENY"), "comma-separated connector denylist (hidden + blocked at deploy)")
@@ -180,10 +188,22 @@ func main() {
 	if *oidcIssuer != "" {
 		// Client secret is env-only, like the admin token.
 		clientSecret := os.Getenv("SHIFT_HUB_OIDC_CLIENT_SECRET")
-		opts.OIDC, opts.OIDCFlow = mustOIDC(*oidcIssuer, *oidcClientID, clientSecret, *oidcRedirect)
+		opts.OIDC, opts.OIDCFlow = mustOIDC(*oidcIssuer, *oidcClientID, clientSecret, *oidcRedirect, *oidcGroupsClaim)
 		if adminToken != "" {
 			slog.Warn("break-glass admin token is set alongside OIDC — unset SHIFT_HUB_ADMIN_TOKEN once OIDC login works",
 				shiftlog.KeyEvent, "hub.breakglass.enabled")
+		}
+		// Seed the first grant, if asked and if there is none (ADR-0054 §3).
+		// After the first boot this does nothing at all, which is what makes
+		// the variable safe to leave in a manifest: it cannot re-grant access
+		// to an identity an administrator has revoked.
+		seeded, err := st.SeedBootstrapAdmin(ctx, *oidcIssuer, *bootstrapAdmin)
+		if err != nil {
+			shiftlog.Fatalf("hubd: seeding the bootstrap admin grant: %v", err)
+		}
+		if seeded {
+			slog.Info("seeded the first admin grant from SHIFT_HUB_BOOTSTRAP_ADMIN",
+				shiftlog.KeyEvent, "hub.grants.bootstrapped")
 		}
 	}
 	if *kekFile != "" {
@@ -336,15 +356,16 @@ func main() {
 // mustOIDC discovers the issuer with retry — in compose the IdP may
 // start after hubd, and failing the whole hub for a slow IdP would be a
 // worse failure mode than a short boot delay.
-func mustOIDC(issuer, clientID, clientSecret, redirectURL string) (*oidcauth.Verifier, *oidcauth.Flow) {
+func mustOIDC(issuer, clientID, clientSecret, redirectURL, groupsClaim string) (*oidcauth.Verifier, *oidcauth.Flow) {
 	const attempts = 30
+	cfg := oidcauth.Config{IssuerURL: issuer, ClientID: clientID, GroupsClaim: groupsClaim}
 	for i := 1; ; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		verifier, err := oidcauth.New(ctx, oidcauth.Config{IssuerURL: issuer, ClientID: clientID})
+		verifier, err := oidcauth.New(ctx, cfg)
 		if err == nil && redirectURL != "" {
 			var flow *oidcauth.Flow
 			flow, err = oidcauth.NewFlow(ctx, oidcauth.FlowConfig{
-				Config:       oidcauth.Config{IssuerURL: issuer, ClientID: clientID},
+				Config:       cfg,
 				ClientSecret: clientSecret,
 				RedirectURL:  redirectURL,
 			})

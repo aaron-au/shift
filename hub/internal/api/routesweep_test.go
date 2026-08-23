@@ -115,6 +115,15 @@ func sweepCases() []sweepCase {
 		{pattern: "GET /api/v1/usage", path: "/api/v1/usage", realm: "admin", mode: modeDeadDB, want: 500},
 		{pattern: "GET /api/v1/usage/events", path: "/api/v1/usage/events", realm: "admin", mode: modeDeadDB, want: 500},
 		{pattern: "GET /api/v1/secrets", path: "/api/v1/secrets", realm: "admin", mode: modeDeadDB, want: 500},
+		// User administration (ADR-0054).
+		{pattern: "GET /api/v1/users", path: "/api/v1/users", realm: "admin", mode: modeDeadDB, want: 500},
+		{pattern: "GET /api/v1/grants", path: "/api/v1/grants", realm: "admin", mode: modeDeadDB, want: 500},
+		// The issuer is explicit: this hub has no OIDC configured to default
+		// from, and the point of the case is the STORE arm, not the validator.
+		{pattern: "PUT /api/v1/grants", path: "/api/v1/grants", realm: "admin",
+			body: `{"issuer":"https://idp.example","match_kind":"email","match_value":"x@example.com","role":"viewer"}`,
+			mode: modeDeadDB, want: 422},
+		{pattern: "DELETE /api/v1/grants/{id}", path: "/api/v1/grants/00000000-0000-0000-0000-000000000000", realm: "admin", mode: modeDeadDB, want: 500},
 		{pattern: "GET /api/v1/connections", path: "/api/v1/connections", realm: "admin", mode: modeDeadDB, want: 500},
 		{pattern: "GET /api/v1/publisher-keys", path: "/api/v1/publisher-keys", realm: "admin", mode: modeDeadDB, want: 500},
 		{pattern: "GET /api/v1/connectors", path: "/api/v1/connectors", realm: "admin", mode: modeDeadDB, want: 500},
@@ -199,6 +208,7 @@ func sweepCases() []sweepCase {
 		{pattern: "POST /api/v1/runners/register", path: "/api/v1/runners/register", body: badJSON, want: 400},
 		{pattern: "POST /api/v1/runners/certificate", path: "/api/v1/runners/certificate", realm: "runner", body: badJSON, want: 400},
 		{pattern: "POST /api/v1/lease", path: "/api/v1/lease", realm: "runner", body: badJSON, want: 400},
+		{pattern: "POST /api/v1/task-grants", path: "/api/v1/task-grants", realm: "runner", body: badJSON, want: 400},
 		{pattern: "POST /api/v1/tasks/{id}/heartbeat", path: "/api/v1/tasks/" + ghostID + "/heartbeat",
 			realm: "runner", body: `{}`, want: 409},
 		{pattern: "POST /api/v1/tasks/{id}/complete", path: "/api/v1/tasks/" + ghostID + "/complete",

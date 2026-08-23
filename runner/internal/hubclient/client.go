@@ -46,6 +46,7 @@ func Register(ctx context.Context, baseURL, token, name string) (runnerID string
 }
 
 func registerWith(ctx context.Context, hc *http.Client, baseURL, token, name string) (runnerID string, c *Client, err error) {
+	//nolint:errchkjson // a map[string]string has no unmarshalable value: this error cannot occur
 	body, _ := json.Marshal(map[string]string{"token": token, "name": name})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		strings.TrimRight(baseURL, "/")+"/api/v1/runners/register", bytes.NewReader(body))
@@ -73,6 +74,32 @@ func registerWith(ctx context.Context, hc *http.Client, baseURL, token, name str
 	return out.RunnerID, New(baseURL, out.Secret), nil
 }
 
+// TaskGrant is the task-scoped secret capability the hub issues alongside a
+// lease (ADR-0055). It authorizes exactly the secrets and connections
+// reachable from that task's document, for that runner, while that lease is
+// live, ONCE.
+//
+// The token is plaintext and exists only in memory, for the life of one
+// attempt. Never log it, never write it to disk, and never put it in an error
+// — it is a credential, held to the same rule as the values it unlocks.
+type TaskGrant struct {
+	ID    string `json:"id"`
+	Token string `json:"token"`
+}
+
+// taskGrantHeader carries `<id>.<token>` on every resolve request.
+const taskGrantHeader = "X-Shift-Task-Grant"
+
+// header renders the grant for transport. A zero grant renders empty, which
+// the hub refuses with 403 — the correct answer for a path that reached a
+// resolve call without a capability.
+func (g TaskGrant) header() string {
+	if g.ID == "" || g.Token == "" {
+		return ""
+	}
+	return g.ID + "." + g.Token
+}
+
 // LeasedTask is one claimed queue entry.
 type LeasedTask struct {
 	ID             string          `json:"id"`
@@ -96,6 +123,12 @@ type LeasedTask struct {
 	Checkpoint          []byte `json:"checkpoint,omitempty"`
 	CheckpointConnector string `json:"checkpoint_connector,omitempty"`
 	CheckpointVersion   string `json:"checkpoint_version,omitempty"`
+
+	// Grant is the capability issued with this lease (ADR-0055). `json:"-"`
+	// because it arrives as a sibling of the task in the lease response, not
+	// inside it: the hub must never serialise a live token into a durable task
+	// record, and mirroring that shape here keeps the two ends honest.
+	Grant TaskGrant `json:"-"`
 }
 
 // Lease long-polls for work. Returns (nil, nil) when the queue stayed
@@ -114,10 +147,12 @@ func (c *Client) Lease(ctx context.Context, wait time.Duration) (*LeasedTask, ti
 		var out struct {
 			Task            LeasedTask `json:"task"`
 			LeaseTTLSeconds int        `json:"lease_ttl_seconds"`
+			Grant           TaskGrant  `json:"grant"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 			return nil, 0, err
 		}
+		out.Task.Grant = out.Grant
 		return &out.Task, time.Duration(out.LeaseTTLSeconds) * time.Second, nil
 	default:
 		return nil, 0, fmt.Errorf("hubclient: lease: %s", readErr(resp))
@@ -298,6 +333,7 @@ func (c *Client) ReportExecution(ctx context.Context, rep ExecutionReport) error
 
 // Fail reports a failed attempt; the hub decides requeue vs terminal.
 func (c *Client) Fail(ctx context.Context, taskID, msg string) error {
+	//nolint:errchkjson // a map[string]string has no unmarshalable value: this error cannot occur
 	raw, _ := json.Marshal(map[string]string{"error": msg})
 	resp, err := c.do(ctx, http.MethodPost, "/api/v1/tasks/"+taskID+"/fail", string(raw))
 	if err != nil {
@@ -404,12 +440,17 @@ func (c *Client) PublisherKeys(ctx context.Context) ([][]byte, error) {
 // ResolveSecrets decrypts the named secrets hub-side and returns their
 // values. Callers must never log the returned map or wrap its contents
 // into errors — names only.
-func (c *Client) ResolveSecrets(ctx context.Context, names []string) (map[string]string, error) {
+//
+// The grant is an explicit argument (ADR-0055), not a field on the client and
+// not context state: a resolve call belongs to one attempt, and a path that
+// forgets which attempt it is resolving for must fail to compile rather than
+// send the last one's credential.
+func (c *Client) ResolveSecrets(ctx context.Context, grant TaskGrant, names []string) (map[string]string, error) {
 	raw, err := json.Marshal(map[string][]string{"names": names})
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.do(ctx, http.MethodPost, "/api/v1/secrets/resolve", string(raw))
+	resp, err := c.doWithGrant(ctx, http.MethodPost, "/api/v1/secrets/resolve", string(raw), grant)
 	if err != nil {
 		return nil, err
 	}
@@ -442,14 +483,17 @@ type Connection struct {
 //
 // Callers must never log the returned secret map or wrap its contents into
 // errors — names only.
-func (c *Client) ResolveTaskConfig(ctx context.Context, connections, secrets []string) (map[string]Connection, map[string]string, error) {
+//
+// The grant (ADR-0055) is explicit and required: the hub answers 403 without
+// one, and 403 for one that does not cover every name asked for.
+func (c *Client) ResolveTaskConfig(ctx context.Context, grant TaskGrant, connections, secrets []string) (map[string]Connection, map[string]string, error) {
 	raw, err := json.Marshal(map[string][]string{
 		"connections": connections, "secrets": secrets,
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	resp, err := c.do(ctx, http.MethodPost, "/api/v1/task-config/resolve", string(raw))
+	resp, err := c.doWithGrant(ctx, http.MethodPost, "/api/v1/task-config/resolve", string(raw), grant)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -465,6 +509,40 @@ func (c *Client) ResolveTaskConfig(ctx context.Context, connections, secrets []s
 		return nil, nil, fmt.Errorf("hubclient: resolve task config: %w", err)
 	}
 	return out.Connections, out.Secrets, nil
+}
+
+// RequestTaskGrant asks the hub for a capability covering one non-queue
+// execution — a webhook, a direct POST, or a synchronous run (ADR-0055 §3).
+//
+// These never enter the hub queue (ADR-0016), so there is no lease to carry a
+// grant and the runner must ask. The hub issues one ONLY for references that
+// appear in a flow document it already holds under this name: a document
+// handed straight to this runner's control API cannot name a secret no stored
+// version of that flow references, which is what stops the runner's own API
+// from being a secret-exfiltration API.
+func (c *Client) RequestTaskGrant(ctx context.Context, flowName string, connections, secrets []string) (TaskGrant, error) {
+	raw, err := json.Marshal(map[string]any{
+		"flow_name": flowName, "secret_names": secrets, "connection_names": connections,
+	})
+	if err != nil {
+		return TaskGrant{}, err
+	}
+	resp, err := c.do(ctx, http.MethodPost, "/api/v1/task-grants", string(raw))
+	if err != nil {
+		return TaskGrant{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusCreated {
+		return TaskGrant{}, fmt.Errorf("hubclient: task grant for flow %q: %s", flowName, readErr(resp))
+	}
+	var g TaskGrant
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&g); err != nil {
+		return TaskGrant{}, fmt.Errorf("hubclient: task grant for flow %q: %w", flowName, err)
+	}
+	if g.ID == "" || g.Token == "" {
+		return TaskGrant{}, fmt.Errorf("hubclient: task grant for flow %q: hub returned an empty grant", flowName)
+	}
+	return g, nil
 }
 
 // WebhookConfig is a hub-authored hook the runner should serve: the name,
@@ -526,6 +604,14 @@ func (c *Client) SyncGateways(ctx context.Context) ([]Gateway, error) {
 }
 
 func (c *Client) do(ctx context.Context, method, path, body string) (*http.Response, error) {
+	return c.doWithGrant(ctx, method, path, body, TaskGrant{})
+}
+
+// doWithGrant is do plus the ADR-0055 capability header. Separate from do
+// rather than a variadic parameter on it: a variadic would let a resolve call
+// compile with no grant, which is precisely the mistake this exists to make
+// impossible.
+func (c *Client) doWithGrant(ctx context.Context, method, path, body string, grant TaskGrant) (*http.Response, error) {
 	var rd io.Reader
 	if body != "" {
 		rd = strings.NewReader(body)
@@ -543,6 +629,9 @@ func (c *Client) do(ctx context.Context, method, path, body string) (*http.Respo
 	}
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if h := grant.header(); h != "" {
+		req.Header.Set(taskGrantHeader, h)
 	}
 	return c.hc.Do(req)
 }

@@ -236,6 +236,9 @@ func (s *Store) Add(t *Task) {
 // retireGauge decrements the in-flight gauge for a task leaving state st.
 // Terminal states hold no gauge, so they retire to nothing.
 func (s *Store) retireGauge(st State) {
+	//exhaustive:ignore
+	// Terminal states hold no gauge, so they retire to nothing — stated in the doc
+	// comment above.
 	switch st {
 	case StateWaiting:
 		s.totals.Waiting--
@@ -290,7 +293,11 @@ func (s *Store) Update(id string, fn func(*Task)) {
 		}
 	case StateFailed:
 		s.totals.Failed++
-	default:
+	case StateWaiting:
+		// Nothing transitions BACK to waiting — it is the state a task is
+		// created in. Named rather than left to a default so that adding a
+		// State fails this switch instead of silently leaking the gauge that
+		// retireGauge just decremented.
 	}
 }
 
