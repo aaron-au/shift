@@ -83,7 +83,7 @@ const connProps = `
     "sas_url": {"type": "string", "title": "Container SAS URL", "description": "Container-scoped SAS URL (alternative to account credentials; container field then unused)", "x-shift-secret": true},
     "container": {"type": "string", "title": "Container", "description": "Blob container name (required unless a container SAS URL is used)"},
     "endpoint": {"type": "string", "title": "Blob endpoint", "description": "Override service endpoint for Azurite/custom clouds, e.g. http://127.0.0.1:10000/devstoreaccount1"},
-    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off; needed for Azurite)", "default": false}`
+    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off; needed for Azurite)", "description": "Only effective when the DEPLOYMENT permits it: an operator must set SHIFT_ALLOW_LOCAL_EGRESS=1 in the runner's environment. Without that, a flow setting this is refused when it is configured.", "default": false}`
 
 // Per-action schemas. get/put stream a single blob; list enumerates a prefix;
 // delete removes the configured blob and emits a status record.
@@ -168,7 +168,10 @@ func (c *config) validateAuth() error {
 	if err := validateAccountName(c.Account); err != nil {
 		return err
 	}
-	return nil
+	// allow_local asks to switch the network guard off; only the deployment
+	// can say yes (sdk.EnvAllowLocalEgress). Azurite on loopback is the
+	// legitimate case, and it is a deployment's call, not a flow author's.
+	return sdk.RequireLocalEgress("azureblob", c.AllowLocal)
 }
 
 // accountName is Azure's own rule for a storage account: 3–24 characters,
@@ -407,9 +410,9 @@ func checkAddr(allowLocal bool, address string) error {
 	}
 	switch {
 	case ip.IsLoopback(), ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast(), ip.IsUnspecified():
-		return fmt.Errorf("azureblob: refusing %s (loopback/link-local; set allow_local for dev/Azurite)", ip)
+		return fmt.Errorf("azureblob: refusing %s (loopback/link-local; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 	case ip.IsPrivate(), cgNAT.Contains(ip):
-		return fmt.Errorf("azureblob: refusing %s (private/internal range; set allow_local to reach internal targets)", ip)
+		return fmt.Errorf("azureblob: refusing %s (private/internal range; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 	}
 	return nil
 }

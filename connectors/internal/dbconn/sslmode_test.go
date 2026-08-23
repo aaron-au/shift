@@ -49,6 +49,8 @@ func TestAnExplicitSSLModeIsHonoured(t *testing.T) {
 // sslmode it carries or omits. Rewriting it would be editing a credential we
 // were handed.
 func TestAFullDSNIsPassedThroughUntouched(t *testing.T) {
+	//nolint:gosec // G101: a fabricated DSN, and the password is the point — the
+	// test asserts the string is handed back byte for byte.
 	const given = "postgres://svc:hunter2@db.internal:5432/orders?sslmode=disable"
 	c := &config{DSN: given}
 	if dsn := dsnFor(t, c); dsn != given {

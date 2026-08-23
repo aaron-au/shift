@@ -88,6 +88,7 @@ func infos(names ...string) []os.FileInfo {
 // RAW name and then path.Base()es it, so a server replying "x/.." delivers ".."
 // and path.Join(dir, "..") is the parent directory.
 func TestAListingEntryThatEscapesTheListedDirectoryIsRefused(t *testing.T) {
+	allowLocalEgress(t)
 	for _, name := range hostileNames {
 		t.Run(fmt.Sprintf("%q", name), func(t *testing.T) {
 			s := &listSource{}
@@ -116,6 +117,7 @@ func TestAListingEntryThatEscapesTheListedDirectoryIsRefused(t *testing.T) {
 // legitimate on a real server and must survive — including the ones that
 // display misleadingly, which are an audit-trail hazard rather than a traversal.
 func TestAListingOfOrdinaryNamesStillSucceeds(t *testing.T) {
+	allowLocalEgress(t)
 	s := &listSource{}
 	if err := s.load("/incoming", infos(legitimateNames...)); err != nil {
 		t.Fatalf("a listing of ordinary names was refused: %v", err)
@@ -145,6 +147,7 @@ func TestAListingOfOrdinaryNamesStillSucceeds(t *testing.T) {
 // SFTP server rather than a fabricated reply: the names below are ones a
 // customer really has, and they must survive list → get end to end.
 func TestARealListingOfAwkwardFilenamesRoundTrips(t *testing.T) {
+	allowLocalEgress(t)
 	dir := t.TempDir()
 	// A subset that every filesystem the CI runs on accepts.
 	names := []string{"invoices 2026-08.ndjson", "rapport-ao\u00fbt.ndjson", "发票.ndjson", "-rf.ndjson"}
@@ -185,6 +188,7 @@ func TestARealListingOfAwkwardFilenamesRoundTrips(t *testing.T) {
 // verb act on a file other than the one the flow document names, which is the
 // failure this whole audit is about. The path never becomes a LOCAL path.
 func TestAConfiguredRemotePathIsSentToTheServerUnaltered(t *testing.T) {
+	allowLocalEgress(t)
 	outside := t.TempDir()
 	target := filepath.Join(outside, "held.ndjson")
 	if err := os.WriteFile(target, []byte(`{"a":1}`+"\n"), 0o600); err != nil {
@@ -229,6 +233,7 @@ func TestAConfiguredRemotePathIsSentToTheServerUnaltered(t *testing.T) {
 // the author listed, which is the escape the entry-name guard exists to stop —
 // just arriving by a different route.
 func TestASymlinkOutOfTheTreeIsListedButNeverResolvedIntoItsTargetPath(t *testing.T) {
+	allowLocalEgress(t)
 	dir := t.TempDir()
 	outside := t.TempDir()
 	if err := os.WriteFile(filepath.Join(outside, "secret.ndjson"), []byte("x\n"), 0o600); err != nil {

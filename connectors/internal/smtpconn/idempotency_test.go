@@ -56,6 +56,7 @@ func sendAttempt(t *testing.T, key string) []string {
 }
 
 func TestARedispatchedAttemptReusesItsMessageIDs(t *testing.T) {
+	allowLocalEgress(t)
 	if testing.Short() {
 		t.Skip("binds a TCP port; skipped under -short")
 	}

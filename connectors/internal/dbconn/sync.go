@@ -218,6 +218,9 @@ func (s *syncSource) Checkpoint() []byte {
 // watermark, and silently accepting one would produce a cursor that never
 // advances or advances wrongly.
 func watermarkJSON(v record.Value) (json.RawMessage, error) {
+	//exhaustive:ignore
+	// The arms are every ORDERED scalar. NULL gets its own message because it is
+	// the common mistake; the default is the containers.
 	switch v.Kind() {
 	case record.KindInt, record.KindFloat, record.KindString, record.KindBytes,
 		record.KindDecimal, record.KindTimestamp, record.KindDate, record.KindTime:
@@ -230,6 +233,9 @@ func watermarkJSON(v record.Value) (json.RawMessage, error) {
 }
 
 func scalarOf(v record.Value) any {
+	//exhaustive:ignore
+	// Reached only for the kinds watermarkJSON has already accepted, so the
+	// default is KindString/KindBytes.
 	switch v.Kind() {
 	case record.KindInt:
 		return v.Int()

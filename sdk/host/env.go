@@ -48,6 +48,24 @@ var connectorOwned = []string{
 	// restriction, not a capability: without it fsconn refuses every path, so
 	// dropping it fails closed but breaks a legitimate deployment.
 	"SHIFT_FS_ROOTS",
+	// Permission for a network connector to reach local/internal addresses —
+	// loopback, link-local (169.254.169.254), RFC1918/ULA, CGNAT — and, in the
+	// three connectors that conflate the two, to relax transport verification
+	// (sftp host key, ftp plaintext credentials, smtp without STARTTLS). See
+	// sdk.EnvAllowLocalEgress for the full reasoning.
+	//
+	// This one is a CAPABILITY, the mirror image of SHIFT_FS_ROOTS: without it
+	// every connector REFUSES a document that sets `allow_local`, so dropping
+	// it also fails closed — it just fails closed from the other direction.
+	//
+	// It lives in this tier rather than in the flow document because a boolean
+	// an author can type is a boolean an author can grant themselves, and what
+	// it grants is the runner's whole internal network — a deployment decision,
+	// not a design-time one. Here only an operator with the runner's
+	// environment can set it, and a deployment cannot re-open it through
+	// SHIFT_CONNECTOR_ENV_ALLOW either, because that tier refuses every SHIFT_
+	// name.
+	"SHIFT_ALLOW_LOCAL_EGRESS",
 }
 
 // EnvAllowExtra names additional variables to pass through, comma-separated,

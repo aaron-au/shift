@@ -73,7 +73,7 @@ const configSchema = `{
         "token": {"type": "string", "title": "Token", "x-shift-secret": true}
       }
     },
-    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (SSRF guard off)", "default": false},
+    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (SSRF guard off)", "description": "Only effective when the DEPLOYMENT permits it: an operator must set SHIFT_ALLOW_LOCAL_EGRESS=1 in the runner's environment. Without that, a flow setting this is refused when it is configured.", "default": false},
     "timeout_seconds": {"type": "integer", "title": "Timeout (seconds)", "description": "Bounds the whole request including reading the response body", "default": 300},
     "max_decompression_ratio": {"type": "integer", "title": "Max decompression ratio", "description": "Refuse a gzip response that inflates to more than this many bytes per wire byte", "default": 100}
   }
@@ -91,9 +91,10 @@ type commonConfig struct {
 		Pass  string `json:"pass"`
 		Token string `json:"token"`
 	} `json:"auth"`
-	// AllowLocal permits internal-network targets — loopback, link-local,
+	// AllowLocal REQUESTS internal-network targets — loopback, link-local,
 	// unspecified, RFC1918/ULA private, and CGNAT (off by default: SSRF guard,
-	// ADR-0007, issue #5). Self-hosted runners set it to reach internal APIs.
+	// ADR-0007, issue #5). It is not a grant: the deployment decides, via
+	// sdk.EnvAllowLocalEgress, and validate refuses the document otherwise.
 	AllowLocal bool `json:"allow_local"`
 	// TimeoutSeconds bounds the WHOLE request — connect, redirects and every
 	// byte of the response body (http.Client.Timeout), not just the headers.
@@ -109,6 +110,13 @@ type commonConfig struct {
 func (c *commonConfig) validate() error {
 	if c.URL == "" {
 		return errors.New("http: url is required")
+	}
+	// allow_local asks to switch the SSRF guard off; only the deployment can
+	// say yes (sdk.EnvAllowLocalEgress). Checked here rather than in the
+	// dialer so the flow is refused when it is configured, with an error that
+	// names what an operator has to change.
+	if err := sdk.RequireLocalEgress("http", c.AllowLocal); err != nil {
+		return err
 	}
 	if c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = 300
@@ -164,9 +172,9 @@ func (c *commonConfig) client() *http.Client {
 			}
 			switch {
 			case ip.IsLoopback(), ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast(), ip.IsUnspecified():
-				return fmt.Errorf("http: refusing %s (loopback/link-local; set allow_local for dev use)", ip)
+				return fmt.Errorf("http: refusing %s (loopback/link-local; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 			case ip.IsPrivate(), cgNAT.Contains(ip):
-				return fmt.Errorf("http: refusing %s (private/internal range; set allow_local to reach internal targets)", ip)
+				return fmt.Errorf("http: refusing %s (private/internal range; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 			}
 			return nil
 		},

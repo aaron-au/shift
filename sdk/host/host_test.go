@@ -33,7 +33,18 @@ import (
 // allowlist, not the parent environment (env.go) — the same reason a real
 // connector cannot read the runner's credentials.
 func reexecMode(mode string) map[string]string {
-	return map[string]string{"SHIFT_HOST_TEST_MODE": mode}
+	env := map[string]string{"SHIFT_HOST_TEST_MODE": mode}
+	// GOCOVERDIR is how a coverage-instrumented binary reports what it ran.
+	// The child IS this test binary, so without it the statements the re-exec
+	// executes — sdk.Serve's whole prologue — are executed and then not
+	// counted, and `make cover` reads that as untested code. It rides in the
+	// test's own Env map rather than in host.hygiene deliberately: the
+	// allowlist is a security boundary (TC-037), and test plumbing does not
+	// belong in it.
+	if dir := os.Getenv("GOCOVERDIR"); dir != "" {
+		env["GOCOVERDIR"] = dir
+	}
+	return env
 }
 
 func TestMain(m *testing.M) {

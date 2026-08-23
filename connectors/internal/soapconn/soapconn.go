@@ -93,7 +93,7 @@ const callConfigSchema = `{
         "password": {"type": "string", "title": "Password", "x-shift-secret": true}
       }
     },
-    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (SSRF guard off)", "default": false},
+    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (SSRF guard off)", "description": "Only effective when the DEPLOYMENT permits it: an operator must set SHIFT_ALLOW_LOCAL_EGRESS=1 in the runner's environment. Without that, a flow setting this is refused when it is configured.", "default": false},
     "allow_insecure_auth": {"type": "boolean", "title": "Allow basic auth over plaintext http", "description": "Off by default: over http:// the password is readable by every hop and is the same on every call. Set only for an internal service where that is an accepted risk.", "default": false},
     "timeout_seconds": {"type": "integer", "title": "Timeout (seconds)", "description": "Bounds the whole call including reading the response body", "default": 60},
     "max_response_bytes": {"type": "integer", "title": "Max response size (bytes)", "description": "A response larger than this is rejected (never truncated)", "default": 16777216},
@@ -126,10 +126,11 @@ type config struct {
 	// on http:// is common on an internal network, which is why the escape
 	// hatch exists — it just has to be written down (see validate).
 	AllowInsecureAuth bool `json:"allow_insecure_auth"`
-	// AllowLocal permits internal-network targets — loopback, link-local,
+	// AllowLocal REQUESTS internal-network targets — loopback, link-local,
 	// unspecified, RFC1918/ULA private, and CGNAT (off by default: SSRF guard,
-	// mirrors the http connector, issue #5). Self-hosted runners set it to
-	// reach internal SOAP services.
+	// mirrors the http connector, issue #5). It is not a grant: the deployment
+	// decides, via sdk.EnvAllowLocalEgress, and validate refuses the document
+	// otherwise.
 	AllowLocal bool `json:"allow_local"`
 	// TimeoutSeconds bounds the WHOLE call — connect, redirects and every byte
 	// of the response body (http.Client.Timeout), not just the headers. It is
@@ -159,6 +160,11 @@ func (c *config) validate() error {
 	}
 	if c.EnvelopeTemplate == "" {
 		return errors.New("soap: envelope_template is required")
+	}
+	// allow_local asks to switch the SSRF guard off; only the deployment can
+	// say yes (sdk.EnvAllowLocalEgress).
+	if err := sdk.RequireLocalEgress("soap", c.AllowLocal); err != nil {
+		return err
 	}
 	if c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = 60
@@ -283,9 +289,9 @@ func (c *config) client() *http.Client {
 			}
 			switch {
 			case ip.IsLoopback(), ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast(), ip.IsUnspecified():
-				return fmt.Errorf("soap: refusing %s (loopback/link-local; set allow_local for dev use)", ip)
+				return fmt.Errorf("soap: refusing %s (loopback/link-local; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 			case ip.IsPrivate(), cgNAT.Contains(ip):
-				return fmt.Errorf("soap: refusing %s (private/internal range; set allow_local to reach internal targets)", ip)
+				return fmt.Errorf("soap: refusing %s (private/internal range; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 			}
 			return nil
 		},

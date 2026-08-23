@@ -97,7 +97,7 @@ const connProps = `
     "user": {"type": "string", "title": "Username"},
     "password": {"type": "string", "title": "Password", "x-shift-secret": true},
     "sslmode": {"type": "string", "title": "SSL mode", "description": "Default require: prefer silently continues in CLEARTEXT when the server declines TLS, sending the password in the clear with no error to show it happened. Use verify-full where the certificate can be verified; disable is cleartext, deliberately.", "enum": ["", "disable", "allow", "prefer", "require", "verify-ca", "verify-full"], "default": "require"},
-    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off)", "default": false},
+    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off)", "description": "Only effective when the DEPLOYMENT permits it: an operator must set SHIFT_ALLOW_LOCAL_EGRESS=1 in the runner's environment. Without that, a flow setting this is refused when it is configured.", "default": false},
     "timeout_seconds": {"type": "integer", "title": "Connect timeout (seconds)", "default": 30}`
 
 var (
@@ -159,6 +159,14 @@ type config struct {
 func (c *config) validateConn() error {
 	if c.DSN == "" && (c.Host == "" || c.Database == "") {
 		return errors.New("db: provide dsn, or host and database")
+	}
+	// allow_local asks to switch the network guard off; only the deployment
+	// can say yes (sdk.EnvAllowLocalEgress). An internal database is the
+	// ordinary case for this connector, and it is exactly why the answer has
+	// to come from the operator who owns that network rather than from the
+	// flow document.
+	if err := sdk.RequireLocalEgress("db", c.AllowLocal); err != nil {
+		return err
 	}
 	if c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = 30
@@ -279,12 +287,12 @@ func guard(allowLocal bool) func(string, string, syscall.RawConn) error {
 			if allowLocal {
 				return nil
 			}
-			return fmt.Errorf("db: refusing %s (loopback/link-local; set allow_local for dev use)", ip)
+			return fmt.Errorf("db: refusing %s (loopback/link-local; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		case ip.IsPrivate(), cgNAT.Contains(ip):
 			if allowLocal {
 				return nil
 			}
-			return fmt.Errorf("db: refusing %s (private/internal range; set allow_local to reach internal targets)", ip)
+			return fmt.Errorf("db: refusing %s (private/internal range; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		}
 		return nil
 	}

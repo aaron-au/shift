@@ -79,6 +79,7 @@ func callConfig(endpoint string, params map[string]string) []byte {
 // --- tests -------------------------------------------------------------------
 
 func TestCallParsesSuccessResponse(t *testing.T) {
+	allowLocalEgress(t)
 	var gotAction, gotCT, gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAction = r.Header.Get("SOAPAction")
@@ -154,6 +155,7 @@ func TestCallParsesSuccessResponse(t *testing.T) {
 }
 
 func TestCallSurfacesSOAP11Fault(t *testing.T) {
+	allowLocalEgress(t)
 	// SOAP faults arrive with HTTP 500 — the connector must still parse the
 	// body and turn the Fault into an error, not a bare status error.
 	srv := soapServer(t, http.StatusInternalServerError, fault11Body)
@@ -179,6 +181,7 @@ func TestCallSurfacesSOAP11Fault(t *testing.T) {
 }
 
 func TestCallSurfacesSOAP12Fault(t *testing.T) {
+	allowLocalEgress(t)
 	srv := soapServer(t, http.StatusInternalServerError, fault12Body)
 	s := &callSource{}
 	ctx := context.Background()
@@ -195,6 +198,7 @@ func TestCallSurfacesSOAP12Fault(t *testing.T) {
 }
 
 func TestCallNon2xxWithoutFault(t *testing.T) {
+	allowLocalEgress(t)
 	srv := soapServer(t, http.StatusBadGateway, "upstream exploded")
 	s := &callSource{}
 	ctx := context.Background()
@@ -224,6 +228,7 @@ func TestSSRFGuardRefusesLoopbackByDefault(t *testing.T) {
 }
 
 func TestConfigValidation(t *testing.T) {
+	allowLocalEgress(t)
 	cases := map[string]string{
 		"missing endpoint": `{"envelope_template":"<x/>","allow_local":true}`,
 		"missing template": `{"endpoint":"http://h/svc","allow_local":true}`,

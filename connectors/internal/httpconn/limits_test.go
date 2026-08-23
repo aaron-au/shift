@@ -101,6 +101,7 @@ func bytesAllocated() uint64 {
 // http.Transport had set Accept-Encoding: gzip itself and was decompressing
 // transparently — a path this connector never opted into and could not meter.
 func TestAGzipBombIsRefusedWhileItIsStillInflating(t *testing.T) {
+	allowLocalEgress(t)
 	unit := bytes.Repeat([]byte(`{"a":1,"b":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`+"\n"), 1024)
 	wire, inflated := gzipOf(t, unit, 1024) // ~48 MiB inflated
 	if ratio := inflated / len(wire); ratio < 200 {
@@ -131,6 +132,7 @@ func TestAGzipBombIsRefusedWhileItIsStillInflating(t *testing.T) {
 // Measured before the bound existed: 521,845 bytes on the wire produced 2,561
 // MiB of heap. That is a runner OOM bought for half a megabyte of upload.
 func TestASingleEnormousJSONValueCannotExhaustMemory(t *testing.T) {
+	allowLocalEgress(t)
 	var out bytes.Buffer
 	zw, _ := gzip.NewWriterLevel(&out, gzip.BestCompression)
 	_, _ = io.WriteString(zw, `{"x":"`)
@@ -169,6 +171,7 @@ func TestASingleEnormousJSONValueCannotExhaustMemory(t *testing.T) {
 // and a bound that rejects an ordinary 20x corpus would break more flows than
 // any bomb ever did.
 func TestAWellCompressedResponseStillStreamsEveryRecord(t *testing.T) {
+	allowLocalEgress(t)
 	var raw bytes.Buffer
 	const n = 50_000
 	for i := range n {
@@ -200,6 +203,7 @@ func TestAWellCompressedResponseStillStreamsEveryRecord(t *testing.T) {
 // fed to the record parser as binary garbage. Before the transport's own
 // compression was disabled this surfaced as an unexplained JSON syntax error.
 func TestAnEncodingWeNeverOfferedIsRefused(t *testing.T) {
+	allowLocalEgress(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		w.Header().Set("Content-Encoding", "br")
@@ -218,6 +222,7 @@ func TestAnEncodingWeNeverOfferedIsRefused(t *testing.T) {
 // (ADR-0005). The request timeout covers reading the body, not just the
 // headers, so it is what terminates it.
 func TestAnEndlessResponseIsStoppedByTheRequestTimeout(t *testing.T) {
+	allowLocalEgress(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		fl, _ := w.(http.Flusher)
@@ -251,6 +256,7 @@ func TestAnEndlessResponseIsStoppedByTheRequestTimeout(t *testing.T) {
 // already subsumes one and an idle bound would misfire on a slow legitimate
 // export.
 func TestATricklingResponseIsStoppedByTheRequestTimeout(t *testing.T) {
+	allowLocalEgress(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		w.WriteHeader(http.StatusOK)
@@ -314,6 +320,7 @@ func TestTheRequestTimeoutIsFiniteForEveryConfig(t *testing.T) {
 // bounded, so an endless 200 response cannot hold the sink for the whole
 // request timeout.
 func TestASinkIsNotHeldByAnEndlessSuccessBody(t *testing.T) {
+	allowLocalEgress(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")

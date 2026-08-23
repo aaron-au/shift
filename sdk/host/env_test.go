@@ -87,6 +87,35 @@ func TestTheSpawnContractAndHygieneDoCross(t *testing.T) {
 	}
 }
 
+// The internal-network capability is DEPLOYMENT-owned (sdk.EnvAllowLocalEgress),
+// and this allowlist is the only path it has into a connector. Two halves, and
+// both matter: if the grant did not cross, every legitimate self-hosted
+// deployment would break at configuration time with an error about an
+// environment variable it had already set; if any SHIFT_ variable crossed
+// merely because it starts with SHIFT_, the tier would be a prefix rule and the
+// runner's credentials would be back on the far side of it.
+func TestTheLocalEgressCapabilityCrossesAndNothingElseDoesByPrefix(t *testing.T) {
+	parent := []string{
+		"PATH=/usr/bin",
+		sdk.EnvAllowLocalEgress + "=1",
+		// A SHIFT_ name that is NOT on connectorOwned. It is not a secret and
+		// not dangerous; it is here to prove the tier is a list of names, not
+		// "anything spelled SHIFT_".
+		"SHIFT_RUNNER_NAME=runner-a",
+	}
+	got := envMap(t, childEnv(parent, map[string]string{sdk.EnvSocket: "/tmp/s", sdk.EnvToken: "tok"}))
+
+	if got[sdk.EnvAllowLocalEgress] != "1" {
+		t.Errorf("%s = %q, want the deployment's grant to reach the connector; without it every "+
+			"connector refuses allow_local and a legitimate on-prem deployment cannot run",
+			sdk.EnvAllowLocalEgress, got[sdk.EnvAllowLocalEgress])
+	}
+	if _, ok := got["SHIFT_RUNNER_NAME"]; ok {
+		t.Error("an unlisted SHIFT_ variable crossed; connectorOwned is a reviewed list of names, " +
+			"and a prefix rule here is how the runner's credentials get back out")
+	}
+}
+
 func TestADeploymentCanAllowAmbientCloudIdentity(t *testing.T) {
 	parent := []string{
 		EnvAllowExtra + "=AWS_ROLE_ARN, AWS_WEB_IDENTITY_TOKEN_FILE ,AZURE_CLIENT_ID",

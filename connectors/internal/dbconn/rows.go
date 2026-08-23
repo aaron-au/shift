@@ -78,6 +78,10 @@ func appendValue(ctx context.Context, batch *record.Batch, bld *record.Builder, 
 		// to avoid.
 		bld.TimestampAt(t.UTC())
 	case []byte:
+		//exhaustive:ignore
+		// hintNone is the default, and it must STAY the default: a hint added later
+		// with no arm here still stores the value as a string, where naming hintNone
+		// explicitly and dropping the default would silently discard the column.
 		switch hint {
 		case hintJSON:
 			appendJSON(ctx, batch, bld, t)
@@ -87,6 +91,9 @@ func appendValue(ctx context.Context, batch *record.Batch, bld *record.Builder, 
 			bld.String(t)
 		}
 	case string:
+		//exhaustive:ignore
+		// Same as the []byte case above: the default is hintNone plus any hint added
+		// later, and it keeps the value.
 		switch hint {
 		case hintJSON:
 			appendJSON(ctx, batch, bld, []byte(t))
@@ -242,6 +249,7 @@ func encodeJSON(buf *bytes.Buffer, v record.Value) {
 // writeJSONString writes s as a properly escaped JSON string. json.Marshal on a
 // string never errors, so the discard is safe.
 func writeJSONString(buf *bytes.Buffer, s []byte) {
+	//nolint:errchkjson // a Go string always marshals: this error cannot occur
 	b, _ := json.Marshal(string(s))
 	buf.Write(b)
 }

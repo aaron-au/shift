@@ -198,6 +198,7 @@ func drainGet(t *testing.T, s *getSource) []record.Value {
 }
 
 func TestGetScanPaginationAndDecode(t *testing.T) {
+	allowLocalEgress(t)
 	f := newFake()
 	f.pageSize = 2 // force multiple SCAN pages
 	f.putString("s:1", "hello")
@@ -259,6 +260,7 @@ func TestGetScanPaginationAndDecode(t *testing.T) {
 }
 
 func TestGetPatternFilterAndEmptyPages(t *testing.T) {
+	allowLocalEgress(t)
 	f := newFake()
 	f.pageSize = 1 // each page holds one key; non-matching pages come back empty
 	f.putString("user:1", "a")
@@ -284,6 +286,7 @@ func TestGetPatternFilterAndEmptyPages(t *testing.T) {
 }
 
 func TestGetEmptyKeyspace(t *testing.T) {
+	allowLocalEgress(t)
 	s := &getSource{open: inject(newFake())}
 	if err := s.Open(context.Background(), baseConfig("")); err != nil {
 		t.Fatalf("open: %v", err)
@@ -298,6 +301,7 @@ func TestGetEmptyKeyspace(t *testing.T) {
 }
 
 func TestGetScanError(t *testing.T) {
+	allowLocalEgress(t)
 	f := newFake()
 	f.scanErr = errors.New("boom")
 	s := &getSource{open: inject(f)}
@@ -317,6 +321,7 @@ func writeBatch(t *testing.T, s *setSink, build func(*record.Builder, *record.Ba
 }
 
 func TestSetStaticKeyAndTTL(t *testing.T) {
+	allowLocalEgress(t)
 	f := newFake()
 	s := &setSink{open: inject(f)}
 	if err := s.Open(context.Background(), baseConfig(`,"key":"greeting","ttl_seconds":60`)); err != nil {
@@ -345,6 +350,7 @@ func TestSetStaticKeyAndTTL(t *testing.T) {
 }
 
 func TestSetPerRecordKeyAndValueField(t *testing.T) {
+	allowLocalEgress(t)
 	f := newFake()
 	s := &setSink{open: inject(f)}
 	if err := s.Open(context.Background(), baseConfig(`,"value_field":"payload"`)); err != nil {
@@ -373,6 +379,7 @@ func TestSetPerRecordKeyAndValueField(t *testing.T) {
 }
 
 func TestSetErrors(t *testing.T) {
+	allowLocalEgress(t)
 	newSink := func(cfg string) *setSink {
 		s := &setSink{open: inject(newFake())}
 		if err := s.Open(context.Background(), baseConfig(cfg)); err != nil {
@@ -461,6 +468,7 @@ func runDelete(t *testing.T, f *fakeRedis, key string) record.Value {
 }
 
 func TestDeleteStatusAndIdempotency(t *testing.T) {
+	allowLocalEgress(t)
 	f := newFake()
 	f.putString("victim", "x")
 
@@ -486,6 +494,7 @@ func TestDeleteStatusAndIdempotency(t *testing.T) {
 }
 
 func TestDeleteError(t *testing.T) {
+	allowLocalEgress(t)
 	f := newFake()
 	f.delErr = errors.New("down")
 	s := &deleteSource{open: inject(f)}
@@ -498,6 +507,7 @@ func TestDeleteError(t *testing.T) {
 // --- config validation ----------------------------------------------------
 
 func TestConfigValidation(t *testing.T) {
+	allowLocalEgress(t)
 	cases := map[string]string{
 		"missing addr": `{"allow_local":true}`,
 		"bad addr":     `{"addr":"no-port","allow_local":true}`,

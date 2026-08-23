@@ -86,7 +86,7 @@ const connProps = `
     "access_key_id": {"type": "string", "title": "Access key ID", "x-shift-secret": true},
     "secret_access_key": {"type": "string", "title": "Secret access key", "x-shift-secret": true},
     "path_style": {"type": "boolean", "title": "Path-style addressing", "description": "Use path-style bucket addressing (required by most MinIO setups)", "default": false},
-    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal endpoints (network guard off)", "default": false},
+    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal endpoints (network guard off)", "description": "Only effective when the DEPLOYMENT permits it: an operator must set SHIFT_ALLOW_LOCAL_EGRESS=1 in the runner's environment. Without that, a flow setting this is refused when it is configured.", "default": false},
     "timeout_seconds": {"type": "integer", "title": "Request timeout (seconds)", "default": 300}`
 
 // Per-action schemas.
@@ -158,6 +158,13 @@ func (c *config) validateConn() error {
 	// environment/instance credentials.
 	if c.AccessKeyID == "" || c.SecretAccessKey == "" {
 		return errors.New("s3: access_key_id and secret_access_key are required")
+	}
+	// allow_local asks to switch the network guard off; only the deployment
+	// can say yes (sdk.EnvAllowLocalEgress). A MinIO on the pod network is a
+	// legitimate target — and so is the cloud metadata endpoint, which is why
+	// the answer is an operator's, not an author's.
+	if err := sdk.RequireLocalEgress("s3", c.AllowLocal); err != nil {
+		return err
 	}
 	if c.Region == "" {
 		c.Region = "us-east-1"
@@ -310,9 +317,9 @@ func guard(allowLocal bool) func(string, string, syscall.RawConn) error {
 		}
 		switch {
 		case ip.IsLoopback(), ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast(), ip.IsUnspecified():
-			return fmt.Errorf("s3: refusing %s (loopback/link-local; set allow_local for dev use)", ip)
+			return fmt.Errorf("s3: refusing %s (loopback/link-local; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		case ip.IsPrivate(), cgNAT.Contains(ip):
-			return fmt.Errorf("s3: refusing %s (private/internal range; set allow_local to reach internal targets)", ip)
+			return fmt.Errorf("s3: refusing %s (private/internal range; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		}
 		return nil
 	}

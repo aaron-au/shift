@@ -44,9 +44,9 @@ func TestConnectorDefinition(t *testing.T) {
 	}
 	for _, action := range []string{"get", "post"} {
 		var schema struct {
-			Type       string   `json:"type"`
-			Required   []string `json:"required"`
-			Properties map[string]json.RawMessage
+			Type       string                     `json:"type"`
+			Required   []string                   `json:"required"`
+			Properties map[string]json.RawMessage `json:"properties"`
 		}
 		if err := json.Unmarshal(c.Schemas[action], &schema); err != nil {
 			t.Fatalf("%s schema is not valid JSON: %v", action, err)
@@ -104,6 +104,7 @@ func TestOpenRejectsMalformedConfigJSON(t *testing.T) {
 // TestCustomHeadersAreSent: configured headers reach the target (and do not
 // displace the connector's own Content-Type / Accept).
 func TestCustomHeadersAreSent(t *testing.T) {
+	allowLocalEgress(t)
 	var mu sync.Mutex
 	got := map[string]string{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -138,6 +139,7 @@ func TestCustomHeadersAreSent(t *testing.T) {
 // idempotency key and each batch must carry it suffixed with its ordinal, so a
 // re-dispatched attempt replays the identical key sequence (ADR-0002/0009).
 func TestPostSinkIdempotencyKeyPerBatch(t *testing.T) {
+	allowLocalEgress(t)
 	var mu sync.Mutex
 	var keys []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -182,6 +184,7 @@ func TestPostSinkIdempotencyKeyPerBatch(t *testing.T) {
 // TestPostSinkOmitsIdempotencyKeyWhenUnset: a flow run without a hub task key
 // must not invent one.
 func TestPostSinkOmitsIdempotencyKeyWhenUnset(t *testing.T) {
+	allowLocalEgress(t)
 	var mu sync.Mutex
 	var seen string
 	var present bool
@@ -211,6 +214,7 @@ func TestPostSinkOmitsIdempotencyKeyWhenUnset(t *testing.T) {
 // TestPostSinkRejectsUnencodableRecord: a record the NDJSON encoder cannot
 // represent must fail the batch, not POST a truncated body.
 func TestPostSinkRejectsUnencodableRecord(t *testing.T) {
+	allowLocalEgress(t)
 	var mu sync.Mutex
 	requests := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

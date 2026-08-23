@@ -34,6 +34,7 @@ func errorBodyServer(t *testing.T, status int) *httptest.Server {
 }
 
 func TestGetSourceErrorDoesNotCarryTheResponseBody(t *testing.T) {
+	allowLocalEgress(t)
 	srv := errorBodyServer(t, http.StatusUnprocessableEntity)
 	s := &getSource{}
 	ctx := context.Background()
@@ -52,6 +53,7 @@ func TestGetSourceErrorDoesNotCarryTheResponseBody(t *testing.T) {
 }
 
 func TestPostSinkErrorDoesNotCarryTheResponseBody(t *testing.T) {
+	allowLocalEgress(t)
 	srv := errorBodyServer(t, http.StatusBadRequest)
 	s := &postSink{}
 	ctx := context.Background()

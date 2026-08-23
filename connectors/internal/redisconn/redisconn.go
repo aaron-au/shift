@@ -60,7 +60,7 @@ const connProps = `
     "password": {"type": "string", "title": "Password", "x-shift-secret": true},
     "db": {"type": "integer", "title": "Database", "default": 0},
     "tls": {"type": "boolean", "title": "Use TLS", "default": false},
-    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off)", "default": false}`
+    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off)", "description": "Only effective when the DEPLOYMENT permits it: an operator must set SHIFT_ALLOW_LOCAL_EGRESS=1 in the runner's environment. Without that, a flow setting this is refused when it is configured.", "default": false}`
 
 var (
 	getConfigSchema = `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","title":"Redis get",
@@ -115,7 +115,10 @@ func (c *config) validateConn() error {
 	if c.DB < 0 {
 		return errors.New("redis: db must be >= 0")
 	}
-	return nil
+	// allow_local asks to switch the network guard off; only the deployment
+	// can say yes (sdk.EnvAllowLocalEgress). Redis is almost always internal,
+	// which is precisely why an author must not be able to grant it.
+	return sdk.RequireLocalEgress("redis", c.AllowLocal)
 }
 
 // requirePattern defaults the get SCAN pattern to * (all keys).
@@ -170,12 +173,12 @@ func guard(allowLocal bool) func(string, string, syscall.RawConn) error {
 			if allowLocal {
 				return nil
 			}
-			return fmt.Errorf("redis: refusing %s (loopback/link-local; set allow_local for dev use)", ip)
+			return fmt.Errorf("redis: refusing %s (loopback/link-local; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		case ip.IsPrivate(), cgNAT.Contains(ip):
 			if allowLocal {
 				return nil
 			}
-			return fmt.Errorf("redis: refusing %s (private/internal range; set allow_local to reach internal targets)", ip)
+			return fmt.Errorf("redis: refusing %s (private/internal range; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		}
 		return nil
 	}
@@ -185,6 +188,9 @@ func guard(allowLocal bool) func(string, string, syscall.RawConn) error {
 // bytes, so composite values (map/list) are rejected here — the set verb keeps
 // string values first-class (ADR-0024 base-connector scope).
 func valueToString(v record.Value) (string, error) {
+	//exhaustive:ignore
+	// The arms are every scalar; the default is the containers, which Redis has no
+	// representation for.
 	switch v.Kind() {
 	case record.KindString, record.KindBytes:
 		return v.String(), nil

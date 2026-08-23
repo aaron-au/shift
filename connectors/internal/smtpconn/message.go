@@ -38,6 +38,9 @@ func substitute(tmpl string, rec record.Value) string {
 // Containers are not inlined (their kind name is returned) — a body template
 // should reference scalar fields.
 func valueString(v record.Value) string {
+	//exhaustive:ignore
+	// The arms are every scalar; a container renders as its kind name, as the doc
+	// comment above says.
 	switch v.Kind() {
 	case record.KindString, record.KindBytes:
 		return v.String()
@@ -64,7 +67,7 @@ func renderBody(rec record.Value) string {
 	}
 	var b strings.Builder
 	for i := 0; i < rec.Len(); i++ {
-		b.WriteString(string(rec.KeyAt(i)))
+		b.Write(rec.KeyAt(i))
 		b.WriteString(": ")
 		b.WriteString(valueString(rec.Index(i)))
 		b.WriteByte('\n')

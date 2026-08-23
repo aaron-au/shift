@@ -69,7 +69,7 @@ const sendConfigSchema = `{
     "subject": {"type": "string", "title": "Subject", "description": "Supports $field placeholders substituted from each record"},
     "body_template": {"type": "string", "title": "Body template", "description": "Supports $field placeholders; if empty the whole record is rendered as the body"},
     "starttls": {"type": "boolean", "title": "STARTTLS", "description": "Upgrade the connection with STARTTLS before AUTH (recommended)", "default": true},
-    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off; also permits sending without STARTTLS)", "default": false},
+    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off; also permits sending without STARTTLS)", "description": "Only effective when the DEPLOYMENT permits it: an operator must set SHIFT_ALLOW_LOCAL_EGRESS=1 in the runner's environment. Without that, a flow setting this is refused when it is configured, and a server that does not advertise STARTTLS stays refused.", "default": false},
     "timeout_seconds": {"type": "integer", "title": "Connect timeout (seconds)", "default": 30}
   }
 }`
@@ -121,6 +121,13 @@ func (c *config) validate() error {
 	if c.Password != "" && c.Username == "" {
 		return errors.New("smtp: password set without a username")
 	}
+	// allow_local asks for two privileges at once here — internal targets AND
+	// sending to a server that never offers STARTTLS. Only the deployment can
+	// grant either (sdk.EnvAllowLocalEgress); sendSink.dial re-checks the same
+	// capability, because unencrypted mail is the more dangerous half.
+	if err := sdk.RequireLocalEgress("smtp", c.AllowLocal); err != nil {
+		return err
+	}
 	if c.Port == 0 {
 		c.Port = 587
 	}
@@ -168,12 +175,12 @@ func guard(allowLocal bool) func(string, string, syscall.RawConn) error {
 			if allowLocal {
 				return nil
 			}
-			return fmt.Errorf("smtp: refusing %s (loopback/link-local; set allow_local for dev use)", ip)
+			return fmt.Errorf("smtp: refusing %s (loopback/link-local; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		case ip.IsPrivate(), cgNAT.Contains(ip):
 			if allowLocal {
 				return nil
 			}
-			return fmt.Errorf("smtp: refusing %s (private/internal range; set allow_local to reach internal targets)", ip)
+			return fmt.Errorf("smtp: refusing %s (private/internal range; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		}
 		return nil
 	}

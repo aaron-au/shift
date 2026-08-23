@@ -633,6 +633,7 @@ func TestCloseWithoutOpen(t *testing.T) {
 // skipped unless SHIFT_AMQP_TEST_URL is set and -short is off, so `make check`
 // (which runs -short / SHIFT_COVERAGE) never needs a broker.
 func TestRealBrokerRoundTrip(t *testing.T) {
+	allowLocalEgress(t)
 	url := os.Getenv("SHIFT_AMQP_TEST_URL")
 	if url == "" || testing.Short() {
 		t.Skip("set SHIFT_AMQP_TEST_URL and drop -short to run the real-broker round trip")

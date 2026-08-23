@@ -77,7 +77,7 @@ const connProps = `
     "password": {"type": "string", "title": "Password", "x-shift-secret": true},
     "vhost": {"type": "string", "title": "Virtual host", "default": "/"},
     "tls": {"type": "boolean", "title": "Use TLS (amqps)", "default": false},
-    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal brokers (SSRF guard off)", "default": false},
+    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal brokers (SSRF guard off)", "description": "Only effective when the DEPLOYMENT permits it: an operator must set SHIFT_ALLOW_LOCAL_EGRESS=1 in the runner's environment. Without that, a flow setting this is refused when it is configured.", "default": false},
     "timeout_seconds": {"type": "integer", "title": "Connect timeout (seconds)", "default": 30}`
 
 var (
@@ -152,6 +152,11 @@ type Config struct {
 func (c *Config) validateConn() error {
 	if c.URL == "" && c.Host == "" {
 		return errors.New("amqp: url or host is required")
+	}
+	// allow_local asks to switch the network guard off; only the deployment
+	// can say yes (sdk.EnvAllowLocalEgress).
+	if err := sdk.RequireLocalEgress("amqp", c.AllowLocal); err != nil {
+		return err
 	}
 	if c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = defaultTimeout
@@ -241,12 +246,12 @@ func guard(allowLocal bool) func(string, string, syscall.RawConn) error {
 			if allowLocal {
 				return nil
 			}
-			return fmt.Errorf("amqp: refusing %s (loopback/link-local; set allow_local for dev use)", ip)
+			return fmt.Errorf("amqp: refusing %s (loopback/link-local; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		case ip.IsPrivate(), cgNAT.Contains(ip):
 			if allowLocal {
 				return nil
 			}
-			return fmt.Errorf("amqp: refusing %s (private/internal range; set allow_local to reach internal brokers)", ip)
+			return fmt.Errorf("amqp: refusing %s (private/internal range; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		}
 		return nil
 	}

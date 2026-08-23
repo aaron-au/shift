@@ -309,6 +309,12 @@ func (p *Process) Describe(ctx context.Context) (sdk.Descriptor, error) {
 			DocsURL:     m.GetDocsUrl(),
 		}
 	}
+	// Read back everything the server sends. This descriptor is hashed and
+	// signed by publisher tooling, so a field the server carries and this
+	// reader skips is the same defect from the other end.
+	if cs := resp.GetConnectionSchema(); len(cs) > 0 {
+		d.ConnectionSchema = cs
+	}
 	return d, nil
 }
 

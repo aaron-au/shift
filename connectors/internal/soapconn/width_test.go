@@ -18,6 +18,7 @@ import (
 // This is the same shape as the TC-020 finding — cheap for the sender,
 // expensive for us — with structure doing the amplifying instead of gzip.
 func TestAVeryWideResponseIsBoundedByMemoryNotJustByBytes(t *testing.T) {
+	allowLocalEgress(t)
 	// The narrowest legal element is 8 bytes ("<a></a>" is 7 plus separation),
 	// so a tiny body buys an enormous number of nodes.
 	const elems = 400_000
@@ -63,6 +64,7 @@ func TestAVeryWideResponseIsBoundedByMemoryNotJustByBytes(t *testing.T) {
 // width must not refuse the ordinary case of a SOAP list with many entries,
 // which is most of what these services return.
 func TestAWideResponseWithinReasonIsStillAccepted(t *testing.T) {
+	allowLocalEgress(t)
 	const elems = 5_000
 	var body bytes.Buffer
 	body.WriteString(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><r>`)

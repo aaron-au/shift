@@ -56,6 +56,21 @@ message DescribeResponse {
   // Optional marketplace discovery metadata (M6e). Absent leaves the
   // descriptor byte-identical to a metadata-free one (ADR-0018 parity).
   ConnectorMeta meta = 4;
+  // Optional connection-level config schema (ADR-0034): the fields a reusable
+  // Connection supplies, as opposed to the per-action fields above.
+  //
+  // Added 2026-08-23. Its absence was a real defect, not an omission of
+  // convenience: `sdk.BuildDescriptor` fills Descriptor.ConnectionSchema, the
+  // `describe` CLI path serialises the struct whole and keeps it, and this RPC
+  // path rebuilt the descriptor field by field and silently dropped it. Those
+  // bytes are what gets SIGNED (ADR-0018 v2 digest), so a connector with a
+  // connection schema would produce two different, individually valid
+  // signatures over two different descriptions of the same binary, and nothing
+  // downstream could tell. Latent only because no shipped connector sets it.
+  //
+  // Absent bytes leave the canonical descriptor byte-identical, so adding this
+  // does not invalidate any existing signature.
+  bytes connection_schema = 5;
 }
 
 // ConnectorMeta is optional discovery metadata (M6e): human description,

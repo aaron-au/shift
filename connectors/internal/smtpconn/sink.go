@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aaron-au/shift/engine/record"
+	"github.com/aaron-au/shift/sdk"
 )
 
 // sendSink sends one email per incoming record. Each Write opens a fresh,
@@ -98,9 +99,17 @@ func (s *sendSink) dial(ctx context.Context) (*smtp.Client, error) {
 				_ = cl.Close()
 				return nil, fmt.Errorf("smtp: starttls: %w", err)
 			}
-		} else if !s.cfg.AllowLocal {
+		} else if !s.cfg.AllowLocal || !sdk.LocalEgressAllowed() {
+			// Sending the message (and, below, the credentials) in the clear
+			// takes BOTH halves: the document's allow_local and the
+			// deployment's grant. It is a different privilege from "which
+			// hosts are reachable" and a larger one — the mail body is
+			// payload, on the wire, to every hop. validate() has already
+			// refused a document that asks without the grant; this check keeps
+			// the rule true here on its own terms.
 			_ = cl.Close()
-			return nil, errors.New("smtp: server does not advertise STARTTLS (set allow_local to send without it)")
+			return nil, errors.New("smtp: server does not advertise STARTTLS; sending without it needs " +
+				"allow_local in the flow AND " + sdk.EnvAllowLocalEgress + "=1 in the runner's environment")
 		}
 	}
 	if s.cfg.Username != "" {

@@ -116,6 +116,7 @@ func TestOnReadAcknowledgesImmediately(t *testing.T) {
 func TestAnUnknownAckModeIsRefused(t *testing.T) {
 	fc := &fakeConsume{deliveries: queueOf(1)}
 	s := &consumeSource{dial: func(context.Context, *Config) (consumeChannel, error) { return fc, nil }}
+	//nolint:misspell // the typo IS the input: the assertion is that a misspelled ack_mode is rejected
 	err := s.Open(context.Background(), []byte(`{"host":"broker","queue":"q","ack_mode":"on-recieve"}`))
 	if err == nil {
 		t.Fatal("a misspelled ack_mode was accepted; whichever policy it fell " +

@@ -122,6 +122,7 @@ func oneRecord(fields map[string]string) *record.Batch {
 }
 
 func TestSendDeliversMessage(t *testing.T) {
+	allowLocalEgress(t)
 	if testing.Short() {
 		t.Skip("binds a TCP port; skipped under -short")
 	}
@@ -176,6 +177,7 @@ func TestSendDeliversMessage(t *testing.T) {
 }
 
 func TestSendRendersRecordWhenNoTemplate(t *testing.T) {
+	allowLocalEgress(t)
 	if testing.Short() {
 		t.Skip("binds a TCP port; skipped under -short")
 	}
