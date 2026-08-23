@@ -51,7 +51,7 @@ func TestFilterAndFullyFilteredBatches(t *testing.T) {
 		} else {
 			in.WriteString(`{"keep":false,"i":`)
 		}
-		in.WriteString(string(rune('0' + i)))
+		in.WriteRune(rune('0' + i))
 		in.WriteString("}\n")
 	}
 	out, rep := runNDJSON(t, in.String(), func(p *Pipeline) *Pipeline {

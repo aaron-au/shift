@@ -154,6 +154,10 @@ func (w *Writer) render(i int, c Column, v record.Value) ([]byte, error) {
 	}
 	switch c.Type {
 	case TypeString:
+		//exhaustive:ignore
+		// A string column takes anything renderable: the arms are the kinds that are
+		// ALREADY text and the default renders the rest canonically, which is the point
+		// of the branch.
 		switch v.Kind() {
 		case record.KindString, record.KindBytes:
 			w.cell = append(w.cell, v.Bytes()...)

@@ -48,6 +48,8 @@ func (v Value) Decimal() (coef int64, scale int8) {
 // IsNumeric reports whether the value carries a number: an exact one
 // (KindInt, KindDecimal) or an inexact one (KindFloat).
 func (v Value) IsNumeric() bool {
+	//exhaustive:ignore
+	// A predicate: the arms are the numeric kinds, the default is "not a number".
 	switch v.kind {
 	case KindInt, KindFloat, KindDecimal:
 		return true

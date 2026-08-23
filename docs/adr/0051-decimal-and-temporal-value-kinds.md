@@ -2,10 +2,15 @@
 
 Date: 2026-08-08
 
-Status: **Accepted; building now.** Extends ADR-0004 (hierarchical typed record
-model) and closes issue #4 (`AggSum` accumulates in `float64`). Precedes
-`engine/format/fixedw`, which is the first format that needs these kinds to
-exist.
+Status: **BUILT (2026-08-09, `707c598`).** The kinds live in
+`engine/record/{decimal,temporal}.go`, carried in the free alignment padding
+after `kind` so `record.Value` did not grow; exact 128-bit comparison and
+summation are `engine/record/{value,exactsum}.go`, which is what closed issue #4
+(`AggSum` accumulating in `float64`). Extends ADR-0004 (hierarchical typed
+record model). Preceded `engine/format/fixedw`, the first format that needed
+these kinds to exist.
+
+Originally: **Accepted; building now.**
 
 ## Context
 

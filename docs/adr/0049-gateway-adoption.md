@@ -2,10 +2,22 @@
 
 Date: 2026-08-06
 
-Status: **Designed, build pending.** Amends ADR-0038 §6a (how configuration
-reaches the gateway) and resolves the bootstrap inversion recorded in
-`docs/dev/09-gateway.md` § "Not built yet". Uses the PKI vocabulary of
-ADR-0044.
+Status: **BUILT (2026-08-07, `98bfcc6`).** The gateway side is
+`gateway/internal/adopt` (`/pair`, `/adopt`, `/config`); the hub side is
+`hub/internal/gwsync` (gateway records and the reconcile loop),
+`hub/internal/gwpush` (config push) and `hub/internal/api/gateways.go`, over
+migrations `0015_gateways.sql`, `0016_gateway_install_token.sql` and
+`0017_gateway_routes.sql`. The result is that the gateway holds no routes,
+roster or certificate of its own, and it runs that way in `deploy/k8s` under a
+deny-all-egress NetworkPolicy. Deferred: retiring the deprecated `-identity`
+and `-config` paths, and hub-generated install material — gateway records and
+install tokens are still hand-copied.
+
+Amends ADR-0038 §6a (how configuration reaches the gateway) and resolves the
+bootstrap inversion recorded in `docs/dev/09-gateway.md` § "Not built yet".
+Uses the PKI vocabulary of ADR-0044.
+
+Originally: **Designed, build pending.**
 
 ## Context
 

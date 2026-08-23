@@ -82,6 +82,9 @@ func (w *Writer) Write(ctx context.Context, b *record.Batch) error {
 }
 
 func (w *Writer) cell(v record.Value) (string, error) {
+	//exhaustive:ignore
+	// The arms are every SCALAR kind. The default is the containers, which have no
+	// CSV cell at all — the error names the fix.
 	switch v.Kind() {
 	case record.KindNull:
 		return "", nil

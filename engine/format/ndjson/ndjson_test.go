@@ -80,6 +80,9 @@ func compareValue(t *testing.T, ctx string, v record.Value, want any) {
 			t.Errorf("%q: got %v/%v, want bool %v", ctx, v.Kind(), v.Bool(), w)
 		}
 	case json.Number:
+		//exhaustive:ignore
+		// A json.Number must have parsed to one of the two numeric kinds; the default
+		// is the assertion that it did not.
 		switch v.Kind() {
 		case record.KindInt:
 			i, err := strconv.ParseInt(w.String(), 10, 64)

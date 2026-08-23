@@ -2,7 +2,21 @@
 
 Date: 2026-07-29
 
-Status: **Designed (build deferred)**
+Status: **Partially implemented.** The label-and-selector model is built and
+enforced on one of the two placement paths: a gateway route names its eligible
+runners by selector (`gateway/internal/config/selector.go`), the poll registry
+matches it against hub-asserted labels (`gateway/internal/runners/registry.go`,
+ADR-0041), and the hub owns the route definitions
+(`hub/internal/store/gatewayroutes.go`).
+
+The **hub lease query is untouched**, which is the half this ADR was mainly
+about. `Store.Claim` (`hub/internal/store/queue.go`) still filters on
+`account_id` and the ADR-0048 test-tier flag only; no migration adds a group
+column to `tasks` or `runners`, so any runner in an account may still claim any
+queued task in it. Group-aware leasing, deploy-time placement validation and
+the "no runner in this group" diagnostics are unbuilt.
+
+Originally: **Designed (build deferred).**
 
 ## Context
 

@@ -1,7 +1,15 @@
 # ADR-0019: Studio builder — canvas authoring in a windowed UI shell
 
 Date: 2026-07-20
-Status: Accepted (design); implementation in M5.5 (Studio Builder)
+Status: **BUILT (2026-07-20, `edfcb4c`).** The OS-lite shell and the canvas
+builder are `hub/internal/api/ui.html` — one vanilla-JS file, no build step,
+now ~2,500 lines. Node positions ride in `flowdoc.Document.Layout`
+(`pkg/flowdoc/flowdoc.go`), which validation, `Plan` and the engine all ignore.
+`pkg/flowdoc` stays the only validator; the builder surfaces its 422s.
+Deferred: the visual-polish series (snapping, maximise, light palette, styled
+scrollbars), which is refinement of a shell that already runs.
+
+Originally: **Accepted (design); implementation in M5.5 (Studio Builder).**
 
 ## Context
 

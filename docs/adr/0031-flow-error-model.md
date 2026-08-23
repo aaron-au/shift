@@ -216,7 +216,10 @@ router branches in parallel, and the author always sees which they chose.
   opaque result JSONB, matching the ADR-0013 precedent (no migration for the
   outcome strings).
 - Two new metrics: `shift_flow_dead_letters_total`, `shift_flow_stops_total`
-  (both per-flow, per-step-id).
+  (both per-flow, per-step-id). Only `shift_flow_stops_total` is registered
+  today (`runner/internal/telemetry`); the dead-letter counter arrives with §2,
+  which is the half of this ADR that is not built. Named here so a dashboard
+  built against this list does not silently plot nothing.
 - Honest limitation documented: no cross-branch rollback; ordering is explicit
   sequencing, never a hidden gate on a concurrent tee.
 

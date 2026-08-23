@@ -322,7 +322,10 @@ func TestGraphSecretRefsAcrossSteps(t *testing.T) {
 // spaces are rejected.
 func TestStepIDCharset(t *testing.T) {
 	docFor := func(id string) string {
-		b, _ := json.Marshal(id)
+		b, err := json.Marshal(id)
+		if err != nil {
+			t.Fatalf("quoting id %q: %v", id, err)
+		}
 		return `{"name":"f","start":` + string(b) + `,"steps":[` +
 			`{"id":` + string(b) + `,"type":"source","connector":"http","action":"get","config":{"url":"https://x"},"onComplete":"snk"},` +
 			`{"id":"snk","type":"sink","connector":"http","action":"post","config":{"url":"https://y"}}]}`

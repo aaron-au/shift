@@ -137,6 +137,9 @@ func (v Value) Int() int64 {
 // convenience, which is lossy for both: prefer Decimal and exact comparison
 // when the value's precision is the point (ADR-0051 §4).
 func (v Value) Float() float64 {
+	//exhaustive:ignore
+	// An accessor with a total default: a value carrying no number has no float,
+	// and 0 is the documented answer.
 	switch v.kind {
 	case KindFloat:
 		return math.Float64frombits(v.num)
@@ -216,6 +219,10 @@ func (v Value) EqualScalar(o Value) bool {
 // the path, in either order and at any scales. A comparison involving
 // KindFloat goes through float64 and is therefore as exact as the float is.
 func Compare(a, b Value) (int, bool) {
+	//exhaustive:ignore
+	// Comparability is decided per kind PAIR, so the arms name the comparable kinds
+	// and the default is the right answer for the rest — ok=false, which is the
+	// whole point of the second return value.
 	switch a.kind {
 	case KindBool:
 		if b.kind != KindBool {
@@ -291,6 +298,9 @@ type ScalarBits struct {
 // a batch's allocators, so they cannot be held this way and must be copied with
 // CopyValue instead.
 func ScalarBitsOf(v Value) (ScalarBits, bool) {
+	//exhaustive:ignore
+	// The arms ARE the closed set of inline-payload kinds. The default is every kind
+	// whose payload lives in a batch arena, which is exactly what ok=false reports.
 	switch v.kind {
 	case KindNull, KindBool, KindInt, KindFloat,
 		KindDecimal, KindTimestamp, KindDate, KindTime:
@@ -310,6 +320,9 @@ func (s ScalarBits) Value() Value {
 // other kind, KindFloat included — a float has no exact decimal, and treating
 // one as though it did is how precision goes missing quietly.
 func (v Value) ExactDecimal() (coef int64, scale int8, ok bool) {
+	//exhaustive:ignore
+	// A total default is the contract stated above: no other kind has an exact
+	// decimal, KindFloat included.
 	switch v.kind {
 	case KindDecimal:
 		c, s := v.Decimal()

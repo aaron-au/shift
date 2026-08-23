@@ -243,6 +243,9 @@ func (w *Writer) leaf(name string, v record.Value) error {
 
 // scalar renders a non-container value as text.
 func (w *Writer) scalar(v record.Value) (string, error) {
+	//exhaustive:ignore
+	// The arms are every SCALAR kind, which is what this function is for; a
+	// container reaching it is the error the default reports.
 	switch v.Kind() {
 	case record.KindNull:
 		return "", nil

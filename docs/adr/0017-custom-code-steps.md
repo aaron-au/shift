@@ -1,7 +1,14 @@
 # ADR-0017: Custom-code steps — Starlark inline + Python out-of-process
 
 Date: 2026-07-20
-Status: Accepted (design); implementation deferred (M5b build)
+Status: **Tier 1 BUILT (2026-08-09); tier 2 still deferred.** The inline tier
+ships as the `starlark` step (`runner/internal/starlarkop`), fuel-metered, no
+I/O, no `load()`, and off unless `SHIFT_ALLOW_CODE_STEPS=1`. **ADR-0052**
+records that build and settles the runtime question this ADR left open:
+`go.starlark.net` runs in-process, not Starlark compiled to wasm. The
+out-of-process `python` tier and the reserved `subflow` step type are unbuilt.
+
+Originally: **Accepted (design); implementation deferred (M5b build).**
 
 ## Context
 
@@ -77,8 +84,13 @@ redacted from any error text (ADR-0010).
 
 ## Open questions (resolve at build)
 
-- Starlark-in-wasm artifact source (TinyGo-compiled `go.starlark.net`, a Rust
-  Starlark crate to `wasm32`, or in-process `go.starlark.net`).
+- ~~Starlark-in-wasm artifact source (TinyGo-compiled `go.starlark.net`, a Rust
+  Starlark crate to `wasm32`, or in-process `go.starlark.net`).~~ **Resolved by
+  ADR-0052:** in-process `go.starlark.net`. Wazero would isolate an interpreter
+  bug from the runner, but not the script author from anything, since the author
+  already controls the flow that runs there — and a wasm boundary crossing per
+  record is what would make the step too slow to use on the hot path. Mutually
+  untrusting tenants on one runner are the trigger to revisit.
 - The uv proxy-index infrastructure (what serves the wheels; how the
   hash-pinned lockfile is produced at design time).
 - Per-record vs per-batch invocation for the inline tier (throughput vs

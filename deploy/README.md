@@ -15,8 +15,12 @@ Everything: Postgres, Dex (OIDC), certgen, hubd (TLS), bootstrap
 seeding, and a runner that only accepts registry-signed connectors.
 
 ```sh
-make up          # builds the three images, then compose up
+make up          # builds the four images, then compose up
 ```
+
+`images` builds `hubd`, `runnerd`, `gatewayd` and `tools`. This bundle only
+runs the first two plus `tools`; the gateway is optional (ADR-0038) and has its
+own walkthrough in `k8s/README.md`.
 
 ### Exit-criterion walkthrough
 
@@ -32,6 +36,22 @@ make up          # builds the three images, then compose up
 5. Click the task row: attempts + records in/out + per-op telemetry.
 6. Exactly-once check: every scheduled task's idempotency key is
    `sched:<schedule-id>:<tick>` — re-runs of the same tick collapse.
+7. The runner's own dashboard is on http://localhost:8340 — log in as
+   **`shift` / `shift-dev-only`**.
+
+### Why the runner has a password here
+
+The runner binds `0.0.0.0:8340` in this bundle so the published port reaches
+it, which also puts its control API in front of every other container on the
+Compose network. That API executes supplied flows, registers webhooks and
+serves capture samples, so **runnerd refuses to start** on a non-loopback
+address with no `SHIFT_RUNNER_USERS` — there is no warn-and-serve mode
+(TC-042). The credential in `compose.yml` is a dev default like every other
+value in the file.
+
+The k8s bundle takes the other route: `deploy/k8s/30-runner.yaml` binds
+`127.0.0.1:8340` and serves public traffic anyway, because runners reach OUT
+to `shift-gateway` rather than being reached (ADR-0038).
 
 ### What lives where
 

@@ -110,6 +110,9 @@ func (v Value) DayNanos() int64 {
 // themselves do not carry, so this is a convenience for interoperating with
 // the standard library, not a statement about the value.
 func (v Value) AsTime() time.Time {
+	//exhaustive:ignore
+	// A converter with a total default: the doc comment above states the zero
+	// time for every other kind, and that is the contract.
 	switch v.kind {
 	case KindTimestamp:
 		off := int(v.ZoneOffset() / time.Second)
@@ -166,6 +169,10 @@ const (
 // differently (JSON cannot spell NaN, XML has no notation for infinity), so
 // that rendering stays with the writer that owns the constraint.
 func (v Value) AppendText(dst []byte) []byte {
+	//exhaustive:ignore
+	// The scope is stated in the doc comment above — the kinds with exactly one
+	// correct text form. Every other kind appends nothing, on purpose (KindFloat
+	// most deliberately).
 	switch v.kind {
 	case KindInt:
 		return strconv.AppendInt(dst, v.Int(), 10)

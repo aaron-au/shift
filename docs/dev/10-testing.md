@@ -283,7 +283,23 @@ diagnosed either.
 - **Never pipe a gate through `grep`.** A filtered `make leaks` hid a real
   gitleaks failure. Run gates bare and read the tail.
 - **`golangci-lint cache clean` before `make check`** — a stale cache hides
-  findings the pre-push hook then rejects.
+  findings the pre-push hook then rejects. It also **invents** them: enabling
+  new linters against a warm cache produced 15 phantom `SA5011` "possible nil
+  pointer dereference" reports across `hub` and `gateway`, every one of them a
+  `t.Fatal` guard staticcheck understands perfectly well on a cold run. A
+  finding that survives `cache clean` is real; one that does not was never
+  there. Do not "fix" the second kind.
+- **A coverage drop can mean the measurement broke, not the tests.** TC-037
+  replaced `os.Environ()` at connector spawn with an allowlist. `sdk/host`'s
+  tests re-exec their own binary as the connector child, and that binary reports
+  what it ran through **`GOCOVERDIR`** — which is not on the allowlist, correctly.
+  So `sdk.Serve`'s prologue kept executing and stopped being counted: 85.5% →
+  80.2%, nine statements, no test removed and no behaviour changed. The fix is to
+  pass `GOCOVERDIR` in the test's own `LaunchOptions.Env`, **not** to add it to
+  the allowlist — that list is a security boundary and test plumbing does not
+  belong in it. Before lowering a floor, check that the uncovered lines are
+  really unexecuted rather than merely unreported: diff the two profiles and read
+  which blocks changed.
 - **A coverage failure is a question, not a number.** `engine/stream` dropped
   below its floor because `SpillBuffer`'s **spill path had never executed in any
   test** — the only thing exercising it stayed under the governor budget. The
@@ -351,7 +367,10 @@ ones already answered carry their register row so they are not re-litigated.
 - [ ] **Authorisation, once RBAC lands (issue #16)** — every route, every role,
       including the negative cases. The route sweep is the mechanism.
 - [x] Path/name handling from remote listings — TC-023 ✅
-- [x] SSRF guards on outbound connectors — `pkg/httpsec`, per-connector dial guards
+- [x] SSRF guards on outbound connectors — `pkg/httpsec`, per-connector dial
+      guards, and the guard's own escape hatch: `allow_local` is a request in the
+      flow, granted only by the deployment (`SHIFT_ALLOW_LOCAL_EGRESS`) — TC-046 ✅,
+      TC-047 ✅
 - [x] Untrusted-input fuzzing — TC-003 ✅, TC-017 ✅
 - [ ] **Supply chain** — signature verification fail-closed is tested; is
       *downgrade* (an older signed version) refused where it should be?

@@ -349,8 +349,12 @@ type Op struct {
 	Type string `json:"type"` // filter | project | coerce | flatten | aggregate
 
 	// filter
-	Path  string          `json:"path,omitempty"`
-	Cmp   string          `json:"op,omitempty"` // eq | ne | gt | gte | lt | lte | exists
+	Path string `json:"path,omitempty"`
+	// Cmp: eq | ne | gt | gte | lt | lte | contains | startsWith | endsWith |
+	// exists. The three string operators require a string literal, and
+	// `exists` takes no value at all — see validatePredicate, which is shared
+	// with router routes.
+	Cmp   string          `json:"op,omitempty"`
 	Value json.RawMessage `json:"value,omitempty"`
 
 	// project

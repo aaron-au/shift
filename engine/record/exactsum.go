@@ -114,7 +114,7 @@ func (s *ExactSum) addMagnitude(hi, lo uint64, neg bool) error {
 }
 
 // IsZero reports whether the accumulated total is exactly zero.
-func (s ExactSum) IsZero() bool { return s.Hi == 0 && s.Lo == 0 }
+func (s *ExactSum) IsZero() bool { return s.Hi == 0 && s.Lo == 0 }
 
 // Value returns the sum as a Value: an Int when nothing finer than whole units
 // was ever added, a Decimal otherwise.
@@ -123,7 +123,7 @@ func (s ExactSum) IsZero() bool { return s.Hi == 0 && s.Lo == 0 }
 // scale, because a total like 10 accumulated from values written to 18 decimal
 // places is representable even though 10×10^18 is not. Only a total that
 // survives that is reported as an overflow.
-func (s ExactSum) Value() (Value, error) {
+func (s *ExactSum) Value() (Value, error) {
 	hi, lo, scale := s.Hi, s.Lo, s.Scale
 	for hi != 0 || !fitsInt64(lo, s.Neg) {
 		if scale <= 0 {
@@ -147,7 +147,7 @@ func (s ExactSum) Value() (Value, error) {
 
 // Float returns the sum widened to float64, for the case where a float has
 // joined the column and exactness has already been surrendered.
-func (s ExactSum) Float() float64 {
+func (s *ExactSum) Float() float64 {
 	f := float64(s.Hi)*math.Pow(2, 64) + float64(s.Lo)
 	if s.Neg {
 		f = -f

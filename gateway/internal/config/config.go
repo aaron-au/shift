@@ -1,12 +1,18 @@
 // Package config is the gateway's configuration model — everything the hub
 // pushes (ADR-0038 §6).
 //
-// The gateway owns NO policy. Routes, allowlists, rate limits, TLS mode and
-// certificate material all arrive from the hub and live only in memory. What
-// may sit in a local file is facts about the host — listen addresses, the
-// identity bundle path, log level — and nothing else. The moment a route or an
-// allowlist lands locally there are two sources of truth, and the failure mode
-// is serving stale policy instead of a clean 503.
+// The gateway owns NO policy. Routes, the runner roster and trusted-proxy
+// settings arrive in this pushed document and live only in memory; the
+// gateway's certificate and CA arrive separately, at adoption, over /adopt and
+// /identity (ADR-0049). What may sit in a local file is facts about the host —
+// listen addresses, the state directory, log level — and nothing else. The
+// moment a route or an allowlist lands locally there are two sources of truth,
+// and the failure mode is serving stale policy instead of a clean 503.
+//
+// Per-route rate limiting and a per-route TLS mode are NOT in this model. An
+// earlier version of this comment said they were, and the gateway doc repeated
+// it — a claim about a security control that does not exist is worse than no
+// claim, so if either is added it goes in Route and gets said here.
 package config
 
 import (

@@ -45,7 +45,7 @@ func Handler(mux *http.ServeMux, s *State, version string, apply ConfigApplier, 
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		writeJSON(w, hello)
+		writeJSON(w, hello, log)
 	})
 
 	mux.HandleFunc("POST /adopt", func(w http.ResponseWriter, r *http.Request) {
@@ -89,7 +89,7 @@ func Handler(mux *http.ServeMux, s *State, version string, apply ConfigApplier, 
 			http.Error(w, "cannot build a certificate request", http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, Hello{Fingerprint: s.Fingerprint(), CSR: csr, Version: version})
+		writeJSON(w, &Hello{Fingerprint: s.Fingerprint(), CSR: csr, Version: version}, log)
 	})
 
 	mux.HandleFunc("POST /identity", func(w http.ResponseWriter, r *http.Request) {
@@ -173,7 +173,14 @@ func body(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	return io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 }
 
-func writeJSON(w http.ResponseWriter, v any) {
+// writeJSON takes *Hello rather than `any` so the VALUE can never be the reason
+// this fails; what remains is the connection, which can drop mid-write at any
+// time. That is worth a line in the log and nothing else: the status is already
+// sent, and the caller will see a short read.
+func writeJSON(w http.ResponseWriter, v *Hello, log *slog.Logger) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(v)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Warn("a control response could not be written",
+			"event", "gateway.response_write_failed", "error", err.Error())
+	}
 }

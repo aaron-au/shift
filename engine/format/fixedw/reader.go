@@ -334,6 +334,9 @@ func (r *Reader) temporal(bld *record.Builder, i int, c Column, cell []byte) err
 		// (record/parseerr.go).
 		return fmt.Errorf("not a %s in layout %q", c.Type, layoutFor(c))
 	}
+	//exhaustive:ignore
+	// Reached only for a temporal column (the caller has already matched on that),
+	// so the default is TypeTimestamp.
 	switch c.Type {
 	case TypeDate:
 		bld.Value(record.DateAt(t))

@@ -38,6 +38,9 @@ func (s *typedSink) Close() error { return nil }
 // here rather than in the engine.
 func describe(v record.Value) string {
 	text := v.Text()
+	//exhaustive:ignore
+	// Only the kinds AppendText does not cover need spelling out here; the rest
+	// keep the v.Text() rendering assigned above the switch.
 	switch v.Kind() {
 	case record.KindFloat:
 		text = strconv.FormatFloat(v.Float(), 'g', -1, 64)

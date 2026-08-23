@@ -1,7 +1,9 @@
 # ADR-0010: OIDC admin realm, tenancy enforcement, envelope-encrypted secrets
 
 Date: 2026-07-19
-Status: Accepted
+Status: **Accepted; the KEK provider is evolved by ADR-0026 and runner-side
+resolution by ADR-0035 and ADR-0055.** Tenancy (`store.WithAccount`) and
+envelope encryption are unchanged.
 
 ## Context
 

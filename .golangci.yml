@@ -21,6 +21,40 @@ linters:
     - usestdlibvars # use stdlib consts (http.MethodGet, status codes, ...)
     - thelper      # test helpers must call t.Helper()
     - tparallel    # correct t.Parallel() usage
+    # Enum/API correctness gates. `exhaustive` is the reason this block exists:
+    # ADR-0051 added record kinds (decimal/timestamp/date/time) and a switch with
+    # a `default:` that falls through to string handling compiles fine and is
+    # silently wrong for the new kinds. This is the only linter that fails when
+    # an enum grows a member and a switch doesn't. Suppress with a bare
+    # `//exhaustive:ignore` on its OWN line, with the reason on the line above
+    # it — the linter reads the directive, not prose trailing it, and all 27
+    # in-repo uses take that shape (docs/dev/05-conventions.md agrees). If you
+    # cannot state why the default is total, that is the finding.
+    - exhaustive
+    - errchkjson   # unchecked json.Marshal that CAN fail (vs. provably cannot)
+    - sloglint     # structured-log discipline (ADR-0046 owns the schema)
+    - canonicalheader # non-canonical header key = silent map miss
+    - protogetter  # nil-safe generated getters over direct proto field access
+    - musttag      # structs crossing (un)marshal must carry tags
+    - mirror       # string/[]byte conversion allocs (perf thesis)
+    - unconvert    # redundant type conversions
+    - wastedassign
+    - reassign     # package-level var of another package reassigned
+    - recvcheck    # mixed value/pointer receivers on one type
+    - errname      # error vars/types named per convention
+    - durationcheck # time.Duration multiplied by a Duration
+    - fatcontext   # context built up inside a loop
+    - makezero     # make([]T, n) then append (silent zero prefix)
+    - nilnesserr   # `return nil` where a non-nil error was in hand
+    - asasalint    # []any passed to a variadic ...any (slice-as-single-arg)
+    - bidichk      # bidirectional unicode in source
+    - loggercheck  # key/value pairs balanced in structured log calls
+    - iface        # redundant/unused interface declarations
+    - gocheckcompilerdirectives # malformed //go: directives (silently ignored)
+  # unparam and containedctx are deliberately NOT enabled: unparam's findings here
+  # are almost all test helpers that legitimately take a constant argument today,
+  # and containedctx flags the durability seams where a stored context is the
+  # design (ADR-0002).
   # contextcheck intentionally NOT enabled: this codebase deliberately detaches
   # contexts at durability seams (task execution must outlive the lease request
   # — ADR-0002 at-least-once; cleanup/reports use fresh bounded timeouts). noctx
@@ -29,7 +63,19 @@ linters:
     rules:
       - path: _test\.go
         linters: [prealloc] # test alloc is irrelevant; keep prealloc for hot paths
+      # errchkjson earns its place on the production path, where an unchecked
+      # Marshal of an `any` can put a truncated body on the wire and say
+      # nothing. In a test the value is a literal the test author can see, and
+      # a Marshal that failed would fail the assertion on the next line anyway.
+      - path: _test\.go
+        linters: [errchkjson]
   settings:
+    exhaustive:
+      # Deliberately NOT default-signifies-exhaustive: a `default:` clause is
+      # exactly where a forgotten new record.Kind hides (it gets silently
+      # handled as whatever the default assumes). Turning that on here dropped
+      # the finding count 47 -> 12 and hid the real ones.
+      default-signifies-exhaustive: false
     gosec:
       excludes: [] # no blanket exclusions — suppress inline with justification (ADR-0006)
     # depguard turns the doctrine's dependency direction into a build gate:
@@ -110,6 +156,14 @@ linters:
             - pkg: github.com/aaron-au/shift/hub
               desc: "runner leases from the hub over HTTP; it must not import hub code"
             - pkg: github.com/aaron-au/shift/connectors
+
+issues:
+  # Uncapped, deliberately. The defaults (50 per linter, 3 per identical message)
+  # truncate the report without saying so — the gate still fails, but the list
+  # you fix from is a lie. A gate that under-reports is how a sweep "finishes"
+  # with findings left behind.
+  max-issues-per-linter: 0
+  max-same-issues: 0
 
 formatters:
   enable:

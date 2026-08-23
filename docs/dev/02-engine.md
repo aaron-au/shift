@@ -51,6 +51,18 @@ record, 0 allocs — `record` benchmarks).
 > `Next`/`Close` call. Sources reuse batches. Anything that retains data
 > across batches must deep-copy via `record.CopyValue(dstBatch, v)`.
 
+The contract is enforced, not trusted. `record.(*Batch).Poison()` is the
+primitive: it scribbles over the arena **and** releases it, because reuse alone
+would let a stale view keep reading plausible bytes. `engine/batchtest` wraps a
+source with it (`AssertPoisonSafe`, `AssertPoisonSafeChain`) and destroys each
+batch the instant its lifetime ends, so a reader or operator that retained a
+slice fails its own existing assertions rather than needing a new test
+(TC-009). `engine/leaktest` covers the other half for anything that starts
+goroutines: `TestMain(m) { leaktest.Main(m) }` fails a package that leaves one
+running, by identity diff rather than a denylist (TC-001). Both are stdlib-only
+— `engine/go.mod` has no dependencies and that is the point, which is also why
+the gateway keeps a verbatim copy of `leaktest`.
+
 Construction goes through `batch.Builder()` — a stack machine
 (`BeginMap`/`Key`/`Int`/.../`EndMap`, then `Finish()`). On container close
 the children are copied from scratch into exact-size slab slices. The
@@ -79,12 +91,26 @@ size + explicit operator state.
   `Value.SetIndex`, which works because child slabs are shared).
 - `Flatten(sep)` — nested maps to dotted top-level keys; single shared key
   buffer, zero steady-state allocs.
+- `Map(fields)` — the declarative mapper (ADR-0027): each `MapField` names an
+  output path and one source (a compiled input path, a constant, or a concat
+  expression), with optional default and target kind. Nested output paths build
+  nested maps, so a whole record shape is a data structure rather than code.
+- `Tap()` — passes every batch through untouched. It is the only operator whose
+  purpose is to do nothing: the pipeline stamps each operator with its step id
+  and the sampler keys on that, so an identity operator is what makes "sample
+  here" nameable (ADR-0048 §5, `@probe`). Finding it in a profile costs one
+  batch hand-off, not a missing transform.
 - `Aggregate(spec)` — the blocking, spillable group-by (below).
 
+All of them are built on `Apply(name, fn)`, which appends one named
+`Transform` (batch in, batch out, in-place mutation allowed). Use it directly
+when a transform has no convenience method of its own.
+
 Every operator gets an `OpStats` (batches, records in/out, nanoseconds of
-its own work only). `Pipeline.Run` returns the report; the runner persists
-it per task. Metrics are honest or absent — never wall-clock-as-CPU (a v0
-sin).
+its own work only) named after its kind; `RenameLastOp` stamps the flow step
+id over that name, so telemetry and any `OpError` both carry the step id.
+`Pipeline.Run` returns the report; the runner persists it per task. Metrics
+are honest or absent — never wall-clock-as-CPU (a v0 sin).
 
 ## Memory governance and spill (`engine/mem`, `engine/spill`)
 
@@ -183,8 +209,11 @@ memory-bounded and correct, so spill would only decouple a slow branch — an
 optimization, not a correctness fix.
 
 A branch error becomes an `OpError` tagged with the branch's step id, cancels
-the shared context, and tears down its siblings; `Close` joins every branch
-goroutine before the node reports done, so no goroutine outlives the task.
+the shared context, and tears down its siblings. There is no `Close` on the
+node — the join is `fanoutExec.finish`, which closes the queues (branches drain
+then see EOF), `wg.Wait()`s every branch goroutine, cancels, drains whatever
+was left queued, and closes the upstream. Nothing returns until that has
+happened, so no goroutine outlives the task.
 
 ### What an engine error may say
 
@@ -208,25 +237,99 @@ cells costs nothing. `engine/payloadtest` is the gate.
 
 ### Fan-in: `engine/stream/merge.go`, `join.go`
 
-- **`concat`** — a fair multiplex: forward batches from whichever input has
-  one ready, under the same bounded-queue backpressure. Fully streaming,
-  O(batch) memory, records **moved** not copied, interleaved order.
+- **`concat`** — strict round-robin: one batch per input per turn, skipping
+  inputs that have reached EOF. It is single-goroutine and has no queues at
+  all. Each `Next` pulls exactly one input and forwards its batch, so
+  backpressure is the pull model itself, memory stays at one batch, and
+  records are **moved** rather than copied. Order across inputs is interleaved
+  and unspecified. The price is head-of-line blocking: a slow input stalls the
+  merge for the turn it owns. A ready-input-first multiplex would remove that
+  and is listed in ADR-0029's open questions — correctness does not need it, so
+  it is not built.
 - **`join`** — a keyed equi-join, and the engine's second blocking operator.
   It reuses the aggregate's spill machinery exactly: the **build** (right)
   input is consumed fully into a hash table keyed by the encoded join value,
   each row `TryReserve`ing its cost and the table **grace-hash spilling
-  partitions** on watermark. The **probe** (left) input then streams one
-  batch at a time, loading the relevant spilled partition on demand — so
-  merge memory is bounded by the largest partition, not total cardinality.
-  Build rows are `record.CopyValue`'d in (they must outlive their source
-  batch); probe rows are read within their batch and emitted immediately.
+  partitions** on watermark. Build rows are `record.CopyValue`'d in — they
+  must outlive their source batch.
+
+  There are **two probe paths**, and which one runs decides what the join
+  costs. While the build table fits under the watermark, `fastNext` streams the
+  **probe** (left) input one batch at a time and looks each record up in place:
+  zero-copy, memory ≈ one batch, one pass over the probe.
+
+  Once the build has spilled, the probe stops streaming. `spillProbe` drains
+  the **entire** probe input into one scratch segment first, and `graceNext`
+  then loads one build partition at a time and **re-scans that whole segment
+  for each partition**, keeping only the records that hash to it (probe records
+  come from a reused decode batch, so grace-mode output rows are copied).
+  Memory is still bounded by the largest single partition rather than total
+  cardinality — that part of the claim holds. The I/O is not one pass: it is
+  one full write of the probe plus `Partitions` full reads of it, 8 by default.
+  Size a spilling join against that, and lower `Partitions` to trade probe
+  re-reads for a larger resident partition.
 
   Blocking on the build side only means the common enrichment shape — large
-  left, small right — stays memory-bounded by the right input's table.
+  left, small right — stays memory-bounded by the right input's table, and
+  keeps the fast path.
+
+### The seam between stages: `pipe.go`, `spillbuffer.go`
+
+`RunTee`/`RunRouter` are drivers: they own the upstream pull loop and each
+branch has to terminate at a `Sink`. That is exactly right when a fan-out feeds
+N sinks, and useless when a branch feeds a merge, which needs a `Source`.
+
+`stream.NewPipe(depth)` closes that gap and is the seam the runner actually
+puts between DAG stages. It is a bounded queue exposing a `Sink()` and a
+`Source()`, so two stages run concurrently and press back on each other rather
+than buffering a stream. Two rules it exists to honour: a batch handed to
+`Write` is copied before queueing (batch lifetime — the same copy a
+copy-on-write fan-out branch already pays), and closing the `Source` releases
+any writer blocked on a full queue with `ErrPipeClosed`, so a failed downstream
+tears the producing stage down instead of hanging it. Errors do **not** travel
+through a pipe: the driver that ran a stage reports its failure, and the reader
+just sees the stream end. Giving the pipe two jobs would make error ordering
+racy.
+
+`stream.NewSpillBuffer(store, gov)` is the same seam for the one shape where
+backpressure is the bug (TC-029). In `src → tee → [probe, build] → join`, the
+join will not read the probe branch until the build branch has ended, so a
+bounded pipe on the probe side fills, the tee blocks, and the build side it
+also feeds never gets another record. Nothing times out and the task holds its
+admission reservation forever. There is no rate at which a producer can feed a
+consumer that is not reading, so this buffer's writer never blocks — records
+stay in memory while `mem.Governor` grants them, and the first refusal switches
+it to the scratch store permanently. That "permanently" is what keeps arrival
+order: memory always holds the earliest records, so draining memory then spill
+needs no merge.
+
+### One error out of many (`outcome.go`, ADR-0031)
+
+A fan-out cancels its shared context the moment any branch fails, so the
+innocent siblings and the driver all return `context.Canceled`. Reporting those
+buries the cause; reporting whichever error arrived first is a race between
+goroutines. `stream.Canonical(parent, errs...)` resolves the one error worth
+reporting, in order: a deliberate stop wins and is **not** a failure; otherwise
+the first non-cancellation error in the caller's order (the fan-out executor
+passes branches in declaration order, so it is deterministic); otherwise a
+cancellation only when the **parent** context is done, meaning the caller
+really did abort; otherwise any remaining error, because silently dropping one
+is the thing ADR-0005 forbids.
+
+`stream.ErrStopRequested` is the `@stop` terminal's sentinel and `IsStop`
+matches it. It must not be modelled as a failure: with retry on, the hub would
+re-dispatch a flow the author deliberately ended, and with a default
+dead-letter handler, a clean exit would page someone. `stream.Classify` returns
+the whole `Outcome` — canonical error, `Stopped`, and the id of the step that
+stopped, recovered from the `OpError` tag rather than by parsing a string — so
+a caller cannot report a stop as an error by checking only one half.
 
 The runner compiles a v3 `Plan` onto these primitives in
-`runner/internal/service/service_multipath.go`; see `docs/dev/04-runner.md`
-for which topologies it currently supports (issue #59).
+`runner/internal/service/service_multipath.go`, which dispatches to the general
+compiler in `runner/internal/service/dag.go`. That compiler walks the whole
+adjacency, so **any validated topology runs** — nested fan-outs and mixed
+fan-out/fan-in included. See §"Flow documents" in
+[04-runner.md](04-runner.md) for how a v3 plan maps onto them.
 
 ## Formats (`engine/format/...`)
 
@@ -244,6 +347,18 @@ for which topologies it currently supports (issue #59).
   change the field's JSON *type* and break schema-validating consumers);
   temporal values write as RFC 3339 / ISO 8601 strings, JSON having no
   temporal type.
+
+  `ndjson.NewJSONReader` is the second reader in the package and reuses the
+  same value parser. It reads through an `encoding/json.Decoder`, so it handles
+  a standard JSON **array**, a single object or scalar, and a stream of
+  concatenated values — including pretty-printed input, where the line-based
+  `Reader` cannot help. Only one element's raw bytes plus the current batch are
+  resident; the document is never materialised. The http connector picks
+  between the two on the response `Content-Type`, which is what makes an
+  ordinary JSON API a streaming source. One bound to know about: `Decode`
+  materialises a whole value, so a `valueBudget` caps a single top-level value
+  at `MaxLineBytes`. Nothing bounded it before that, and a gzipped 521,845-byte
+  response with no newlines in it measured 2,561 MiB of heap (TC-019).
 - `csvf`: `encoding/csv` in `ReuseRecord` mode + per-column type hints
   (int/float/bool/decimal/timestamp/date/time; empty typed cells → null; cells
   are trimmed before typed parsing, since CSV exported from a fixed-width
@@ -296,13 +411,76 @@ edit rather than one per connector, and an unknown format is an error rather
 than a silent fall-through to NDJSON. `xmlf` shipped without that wiring and
 was unusable from any node until it was added.
 
+## Schema validation (`engine/schema`)
+
+A closed JSON Schema subset, compiled once and evaluated per value. It exists
+instead of a dependency because JSON Schema's own rule is that an unrecognised
+keyword is an *annotation* and passes silently — which makes a typo a schema
+that validates nothing, forever, with no error anywhere. Here an unknown
+keyword is a compile error, and `format` **asserts** rather than annotates.
+
+### Temporal kinds are string kinds to a schema
+
+The package began as the validator for control-plane documents, which arrive as
+JSON and therefore only ever hold the JSON kinds. ADR-0053 put it on the DATA
+path: a `verify` router compiles a schema once and evaluates it against every
+record flowing through the step (`runner/internal/service/verify.go`). Records
+do not come only from JSON — a CSV or fixed-width source with a
+timestamp/date/time column emits `KindTimestamp`/`KindDate`/`KindTime`
+natively.
+
+The invariant, and the one worth holding onto:
+
+> **A record gets the same verdict as its own JSON rendering.**
+
+The schema author wrote the schema against the shape they saw on the wire, and
+JSON has no temporal type, so the writer emits RFC 3339 / ISO 8601 **strings**.
+Before this was fixed, the type gate had no arm for the temporal kinds and they
+fell to `default: return false` — so a fixed-width feed with a date column sent
+**100% of its records to the verify step's invalid arm**, while the identical
+data routed through NDJSON passed. Nothing in the data or the schema would have
+explained it.
+
+So `typeSet.matches` accepts them as strings, and `evalTemporal` asserts the
+string keywords against `AppendText`'s canonical rendering — the same rendering
+the format writers emit. Accepting the kind but skipping `format` and `pattern`
+would have been the silent-promise failure the package exists to rule out.
+
+Two consequences worth knowing before editing it:
+
+- **`KindTime` can never satisfy `{"format":"time"}`.** JSON Schema's `time` is
+  RFC 3339 *full-time*, which requires a zone offset; `KindTime` carries none by
+  construction. It fails identically for the string a writer would emit, so the
+  behaviour is consistent — the gap is between JSON Schema and the zone-less
+  kind, not between the two paths.
+- **The rendering buffer is rendered twice, on purpose.** `regexp.Match` leaks
+  its argument to the heap and escape analysis is flow-insensitive, so a single
+  buffer shared with the pattern check escapes on *every* temporal value even
+  when the schema has no pattern. Two stack arrays keep the common case at zero
+  allocations and confine the one allocation to schemas that asked for a regex.
+
+Found by `exhaustive` (see [05-conventions.md](05-conventions.md)); pinned by
+`engine/schema/temporal_test.go`, which drives the comparison through the real
+ndjson writer and reader rather than a hand-written approximation.
+
 ## The proof harness (`engine/cmd/shift-bench`)
 
 Deterministic generator (no disk I/O in the measurement), scenarios
-`transform|csv|aggregate|baseline`, and `-max-rss` which turns a run into
-a pass/fail regression check — CI runs transform and aggregate this way on
-every push. `baseline` is the naive buffered implementation, kept
-deliberately: it quantifies what the engine saves (80×/2× at 256 MiB).
+`transform|csv|aggregate|baseline`, and `-max-rss`, which makes a run
+pass/fail: exceed the ceiling and the binary exits non-zero. `make bench` uses
+it on transform (64 MiB in, 100 MiB ceiling) and on aggregate with spill
+(64 MiB in, 8 MiB watermark, 100k groups, 120 MiB ceiling).
+
+**It is not a CI gate today.** The `bench` job in `.github/workflows/ci.yml`
+carries `continue-on-error: true`, so a blown RSS ceiling turns the job red and
+the workflow still passes — the job is there for visibility, because
+benchmark-vs-base comparison on shared runners is too noisy to block on.
+Making the ceiling a real gate means splitting the job in two: the `-max-rss`
+runs without `continue-on-error`, the benchstat comparison keeping it. Worth
+knowing before treating a green build as evidence the memory bound held.
+
+`baseline` is the naive buffered implementation, kept deliberately: it
+quantifies what the engine saves (80×/2× at 256 MiB).
 
 ## Known follow-ups
 

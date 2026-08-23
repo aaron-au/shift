@@ -20,6 +20,8 @@ func dump(t *testing.T, v record.Value) string {
 	var sb strings.Builder
 	var walk func(record.Value)
 	walk = func(v record.Value) {
+		//exhaustive:ignore
+		// A dump helper: containers recurse, every scalar prints as text.
 		switch v.Kind() {
 		case record.KindMap:
 			sb.WriteString("{")

@@ -106,8 +106,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	route := cfg.Lookup(r.Method, r.URL.Path)
 	// A status read lives UNDER the developer's own route (ADR-0042 §3), so it
 	// resolves to that route and inherits its entire policy — token, allowlist,
-	// rate limit, principal. Nothing extra to configure, and nothing that can
-	// drift from the route it belongs to.
+	// required headers, principal. Nothing extra to configure, and nothing that
+	// can drift from the route it belongs to. (Not a rate limit: the gateway
+	// has no per-route limiter, whatever an older version of this comment
+	// claimed.)
 	var taskID string
 	if route == nil {
 		route, taskID = cfg.StatusRequest(r.Method, r.URL.Path)

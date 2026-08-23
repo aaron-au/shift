@@ -8,6 +8,15 @@ secret they reference) shipped as `POST /api/v1/task-config/resolve` +
 runner's registration key) and §2 (opt-in TTL cache, default 0, revocation
 epoch on the lease poll) are designed, build deferred.
 
+**§1 is superseded by ADR-0055 (2026-08-23), which is being built now.** The
+sealed-resolve scheme below hides values from the intermediary but leaves the
+authority untouched: any registered runner may still ask for any secret in the
+account, and sealing the reply to that runner's own key does not narrow what it
+may ask for. ADR-0055 attacks the exposure at that end instead — a task-scoped
+grant issued in the same transaction as the lease, naming the exact secret and
+connection references reachable from that task's document. Build §1 only if the
+intermediary threat outlives the grant. Nothing in §2 or §3 changes.
+
 ## Context
 
 Secrets are stored envelope-encrypted (ADR-0010): a per-secret DEK, the DEK

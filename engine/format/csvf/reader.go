@@ -203,6 +203,9 @@ func (r *Reader) Next(ctx context.Context) (*record.Batch, error) {
 func parseTyped(scratch *[]byte, t ColumnType, cell string) (record.Value, error) {
 	*scratch = append((*scratch)[:0], strings.TrimSpace(cell)...)
 	s := *scratch
+	//exhaustive:ignore
+	// A parse table for the exact kinds only; the string/int/float/bool types are
+	// handled by the caller and never reach here, and the default says so.
 	switch t {
 	case TypeDecimal:
 		return record.ParseDecimal(s)

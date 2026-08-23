@@ -1,7 +1,14 @@
 # ADR-0026: Pluggable secret-store / KEK providers — KMS-KEK first
 
 Date: 2026-07-28
-Status: Accepted (KMS-KEK provider); vault-as-store designed, build deferred
+Status: **Accepted; not built.** The seam this ADR depends on exists and is the
+one ADR-0010 shipped: `hub/internal/kek` defines a `Provider` interface, and its
+only implementation is `NewLocalFiles` — the 32-byte key file. No cloud KMS
+provider is written, no vendor SDK is in `hub/go.mod`, and the
+`SHIFT_HUB_KEK_PROVIDER` selector in §2 is read by no Go code. Both halves are
+deferred: the KMS-KEK providers of §1–§3 and vault-as-store of §7.
+
+Originally: **Accepted (KMS-KEK provider); vault-as-store designed, build deferred.**
 
 ## Context
 
@@ -83,7 +90,12 @@ binary's default build where feasible.
 ### 2. Configuration and selection
 
 A single `SHIFT_HUB_KEK_PROVIDER` selector (default `local`) chooses the
-family; provider-specific settings follow the established env-var style:
+family; provider-specific settings follow the established env-var style.
+
+> **Not wired.** No Go code reads `SHIFT_HUB_KEK_PROVIDER` or any of the
+> per-vendor variables below. Setting them does nothing. The hub takes its KEK
+> from `SHIFT_HUB_KEK_FILE` only, and the table is the target shape rather than
+> a description of today.
 
 | Provider | Selector | Key config |
 |---|---|---|

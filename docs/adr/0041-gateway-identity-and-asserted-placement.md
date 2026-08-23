@@ -2,8 +2,15 @@
 
 Date: 2026-08-05
 
-Status: **Accepted, build starting.** Supersedes the interim shared secret in
-ADR-0038 §6a and closes the self-promotion gap in ADR-0038 §5.
+Status: **BUILT (2026-08-06, `2e4c237`).** The control listener runs mutual TLS
+and fails closed off-loopback without an identity (`gateway/internal/identity`),
+certificates come from the hub's control-plane CA (`hub/internal/pki`), and a
+runner's poll body carries no labels at all — `runner/internal/gwclient/wire.go`
+records that omission as the security property, since a runner that states its
+own placement can promote itself onto any route. Supersedes the interim shared
+secret in ADR-0038 §6a and closes the self-promotion gap in ADR-0038 §5.
+
+Originally: **Accepted, build starting.**
 
 ## Context
 

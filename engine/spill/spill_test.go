@@ -58,6 +58,8 @@ func valueEqualJSONish(t *testing.T, a, b record.Value) bool {
 	if a.Kind() != b.Kind() || a.Len() != b.Len() {
 		return false
 	}
+	//exhaustive:ignore
+	// Containers recurse; the default is every scalar, compared by EqualScalar.
 	switch a.Kind() {
 	case record.KindList:
 		for i := range a.Len() {

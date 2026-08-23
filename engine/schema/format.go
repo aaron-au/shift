@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"bytes"
 	"fmt"
 	"net/netip"
 	"strconv"
@@ -27,6 +28,9 @@ const (
 )
 
 func (f formatKind) String() string {
+	//exhaustive:ignore
+	// formatNone is "no format asserted" and has no name to print; the default is
+	// its rendering.
 	switch f {
 	case formatDateTime:
 		return "RFC 3339 date-time"
@@ -66,6 +70,8 @@ func compileFormat(v any, ptr string) (formatKind, error) {
 }
 
 func (f formatKind) valid(b []byte) bool {
+	//exhaustive:ignore
+	// formatNone asserts nothing, which is exactly what the default returns.
 	switch f {
 	case formatDateTime:
 		return validDateTime(b)
@@ -167,7 +173,7 @@ func parseOffset(rest []byte) (int, bool) {
 }
 
 func validDateTime(b []byte) bool {
-	i := strings.IndexAny(string(b), "Tt ")
+	i := bytes.IndexAny(b, "Tt ")
 	if i != 10 {
 		return false
 	}

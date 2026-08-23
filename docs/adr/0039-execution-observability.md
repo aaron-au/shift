@@ -3,9 +3,12 @@
 Date: 2026-08-04
 
 Status: **Partially implemented.** The per-step diagnostic fields (bytes,
-batches, inclusive wall time) and the per-execution phase record are built.
-Log levels, the log destination, the `task_steps` table and OTel span export
-are designed here and not yet built.
+batches, inclusive wall time) and the per-execution phase record are built. Log
+levels and the log destination were taken over by **ADR-0046** and built
+2026-08-06 (`pkg/shiftlog`, structured JSON on stdout, wired into all three
+binaries). What remains from this ADR is the `task_steps` table and OTel **span**
+export — neither exists; the hub's OTel dependency is the Prometheus metrics
+exporter only, and nothing in the tree opens a span.
 
 Extends **ADR-0020** (observability): metrics shipped in M6a, tracing was
 deferred. This turns tracing on and settles the question ADR-0020 left open —

@@ -126,8 +126,14 @@ func coerceValue(bld *record.Builder, v record.Value, to record.Kind) (record.Va
 	if v.IsNull() || v.Kind() == to {
 		return v, nil
 	}
+	//exhaustive:ignore
+	// A coercion TABLE: the arms are the supported (from, to) pairs and every
+	// unlisted pair falls through to the "unsupported coercion" error at the end of
+	// the function. Same for the inner switches below.
 	switch to {
 	case record.KindInt:
+		//exhaustive:ignore
+		// See the outer switch: an unlisted source kind is an unsupported coercion.
 		switch v.Kind() {
 		case record.KindFloat:
 			return record.Int(int64(v.Float())), nil
@@ -148,6 +154,8 @@ func coerceValue(bld *record.Builder, v record.Value, to record.Kind) (record.Va
 			return record.Int(0), nil
 		}
 	case record.KindFloat:
+		//exhaustive:ignore
+		// See the outer switch: an unlisted source kind is an unsupported coercion.
 		switch v.Kind() {
 		case record.KindInt, record.KindDecimal:
 			return record.Float(v.Float()), nil // widening a decimal here is the caller's stated intent
@@ -159,6 +167,8 @@ func coerceValue(bld *record.Builder, v record.Value, to record.Kind) (record.Va
 			return record.Float(f), nil
 		}
 	case record.KindDecimal:
+		//exhaustive:ignore
+		// See the outer switch: an unlisted source kind is an unsupported coercion.
 		switch v.Kind() {
 		case record.KindInt:
 			return record.Decimal(v.Int(), 0), nil // exact: an int is a decimal at scale 0
@@ -183,6 +193,8 @@ func coerceValue(bld *record.Builder, v record.Value, to record.Kind) (record.Va
 			return d, nil
 		}
 	case record.KindTimestamp:
+		//exhaustive:ignore
+		// See the outer switch: an unlisted source kind is an unsupported coercion.
 		switch v.Kind() {
 		case record.KindString, record.KindBytes:
 			return record.ParseTimestamp(v.Bytes())
@@ -193,6 +205,8 @@ func coerceValue(bld *record.Builder, v record.Value, to record.Kind) (record.Va
 			return record.Value{}, errors.New("cannot coerce an int to a timestamp: the epoch unit is ambiguous; parse from text instead")
 		}
 	case record.KindDate:
+		//exhaustive:ignore
+		// See the outer switch: an unlisted source kind is an unsupported coercion.
 		switch v.Kind() {
 		case record.KindString, record.KindBytes:
 			return record.ParseDate(v.Bytes())
@@ -201,6 +215,8 @@ func coerceValue(bld *record.Builder, v record.Value, to record.Kind) (record.Va
 			return record.DateAt(v.AsTime()), nil
 		}
 	case record.KindTime:
+		//exhaustive:ignore
+		// See the outer switch: an unlisted source kind is an unsupported coercion.
 		switch v.Kind() {
 		case record.KindString, record.KindBytes:
 			return record.ParseTimeOfDay(v.Bytes())
@@ -222,6 +238,8 @@ func coerceValue(bld *record.Builder, v record.Value, to record.Kind) (record.Va
 		}
 	case record.KindString:
 		bld.BeginList() // scratch container so the builder owns the arena copy
+		//exhaustive:ignore
+		// The arms are every kind with a text rendering; the default reports the rest.
 		switch v.Kind() {
 		case record.KindInt:
 			// Appended into a stack buffer, not FormatInt: FormatInt returns a

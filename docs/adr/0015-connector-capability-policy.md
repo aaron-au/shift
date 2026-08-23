@@ -54,6 +54,17 @@ Enforced at three points:
   shared runner touch the host.
 - When capability-metadata lands, `Policy` gains a capability dimension; the
   three enforcement points stay put.
+- **This policy cannot answer the `allow_local` question, and was never able
+  to** (added 2026-08-23 after a security review). It is name-based and
+  hub-wide, so it can only say "no HTTP connector here" — no use to a cloud
+  deployment that legitimately needs one, while a flow author could still set
+  `allow_local: true` and reach loopback, RFC1918, the Kubernetes API or
+  169.254.169.254 from the runner. That gap is closed by a separate mechanism
+  on the other side of the boundary: `SHIFT_ALLOW_LOCAL_EGRESS` in the
+  RUNNER's environment, crossing to the connector child through the
+  `sdk/host` allowlist. The two are complementary, not overlapping — this ADR
+  decides which connectors exist for a deployment, that capability decides
+  what the ones that do exist may reach.
 
 ## Proof
 

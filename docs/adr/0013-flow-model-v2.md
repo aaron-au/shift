@@ -1,7 +1,9 @@
 # ADR-0013: Flow model v2 — step graph with outcome edges
 
 Date: 2026-07-20
-Status: Accepted
+Status: **Accepted; extended by ADR-0029 (flow model v3 DAG)**, which built the
+fan-out and merge this ADR deferred. v2 is the degenerate single-chain DAG and
+runs unchanged.
 
 ## Context
 
@@ -109,10 +111,12 @@ the runner and hub result).
 - No hub migration: the handled-failure outcome rides the existing `error`
   string ("… (handled by onFailure step \"dead\")"); per-step ids ride the
   opaque `result` JSONB.
-- **Deferred, to be superseded by later ADRs:** parallel fan-out + merge +
-  multi-sink data DAG; per-record content routing; sub-flows; multi-step
-  handler sub-pipelines (M5a handler = one sink action); custom-code step
-  types (`wasm`/`python`, reserved here, decided in a later ADR).
+- **Deferred here:** parallel fan-out + merge + multi-sink data DAG and
+  per-record content routing — all decided and built by **ADR-0029** (flow
+  model v3), which added `tee`/`router` fan-out and `merge` fan-in on top of
+  this model; sub-flows and multi-step handler sub-pipelines (M5a handler = one
+  sink action), still deferred; custom-code step types, reserved here and
+  decided in **ADR-0017**, whose tier 1 shipped as `starlark` under ADR-0052.
 
 ## Proof
 
