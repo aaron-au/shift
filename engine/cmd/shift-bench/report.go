@@ -11,20 +11,34 @@ import (
 // numbers suitable for JSON output, benchstat-style comparison, and the
 // rendered results table. Raw counters live on result; this is the report.
 type metrics struct {
-	Scenario     string  `json:"scenario"`
-	InputBytes   int64   `json:"input_bytes"`
-	RecordsIn    int64   `json:"records_in"`
-	RecordsOut   int64   `json:"records_out"`
-	WallNanos    int64   `json:"wall_nanos"`
-	WallSeconds  float64 `json:"wall_seconds"`
-	MiBPerSec    float64 `json:"mib_per_sec"`
-	RecordsPerS  float64 `json:"records_per_sec"`
-	PeakRSSBytes int64   `json:"peak_rss_bytes"`
-	HeapTotal    uint64  `json:"heap_total_bytes"`
-	BytesPerRec  uint64  `json:"bytes_per_record"`
-	AllocsPerRec float64 `json:"allocs_per_record"`
-	GCCycles     uint32  `json:"gc_cycles"`
-	SpillBytes   int64   `json:"spill_bytes"`
+	Scenario     string      `json:"scenario"`
+	InputBytes   int64       `json:"input_bytes"`
+	RecordsIn    int64       `json:"records_in"`
+	RecordsOut   int64       `json:"records_out"`
+	WallNanos    int64       `json:"wall_nanos"`
+	WallSeconds  float64     `json:"wall_seconds"`
+	MiBPerSec    float64     `json:"mib_per_sec"`
+	RecordsPerS  float64     `json:"records_per_sec"`
+	PeakRSSBytes int64       `json:"peak_rss_bytes"`
+	HeapTotal    uint64      `json:"heap_total_bytes"`
+	BytesPerRec  uint64      `json:"bytes_per_record"`
+	AllocsPerRec float64     `json:"allocs_per_record"`
+	GCCycles     uint32      `json:"gc_cycles"`
+	SpillBytes   int64       `json:"spill_bytes"`
+	Ops          []opMetrics `json:"ops"`
+}
+
+// opMetrics is one stage's share of the pipeline. Nanos is time inside the
+// operator only (upstream excluded, see stream.OpStats), so ShareOfWall is a
+// real share and the shares sum to roughly one. This is what answers "how
+// much of the transform is the tokenizer" without reading a profile.
+type opMetrics struct {
+	Name        string  `json:"name"`
+	Nanos       int64   `json:"nanos"`
+	Seconds     float64 `json:"seconds"`
+	ShareOfWall float64 `json:"share_of_wall"`
+	RecordsIn   int64   `json:"records_in"`
+	RecordsOut  int64   `json:"records_out"`
 }
 
 func (res result) metrics() metrics {
@@ -52,6 +66,20 @@ func (res result) metrics() metrics {
 	if recs > 0 {
 		m.BytesPerRec = res.totalAlloc / uint64(recs)
 		m.AllocsPerRec = float64(res.mallocs) / float64(recs)
+	}
+	m.Ops = make([]opMetrics, 0, len(res.report.Ops))
+	for _, op := range res.report.Ops {
+		om := opMetrics{
+			Name:       op.Name,
+			Nanos:      op.Nanos,
+			Seconds:    float64(op.Nanos) / 1e9,
+			RecordsIn:  op.RecordsIn,
+			RecordsOut: op.RecordsOut,
+		}
+		if res.report.WallNanos > 0 {
+			om.ShareOfWall = float64(op.Nanos) / float64(res.report.WallNanos)
+		}
+		m.Ops = append(m.Ops, om)
 	}
 	return m
 }

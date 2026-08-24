@@ -19,6 +19,23 @@ Work: re-run shift-bench on post-Phase-0 main with CPU and alloc profiles. Recor
 
 Exit: baseline table committed (bench doc section), profiles archived, A2/A3/A4 have honest before numbers.
 
+**Done 2026-08-24. Read this before starting A2, A3 or A4.** Baseline and
+profiles are in `docs/bench-M1.md` under "Perf sprint baseline" and
+`docs/bench-profiles/2026-08-24-perf-baseline/`. Three findings change the
+items below:
+
+1. The harness was generating its input with `fmt.Appendf` inside the read
+   stage's timed region. It was 22% of the CPU profile and 100% of the
+   reported allocations. Fixed, byte-identically (TC-065). Every pre-2026-08-24
+   number in this plan and in `docs/bench-M1.md` above that section is wrong
+   in the engine's favour.
+2. The 1 GiB transform is 5.37 s, not 16.6 s, and read-ndjson is 2.95 s of it,
+   not 10.5 s. The absolute-seconds targets in A2 and A3 are already met by
+   about 3x and mean nothing. Restated below.
+3. `flatten` is 28.2% of the transform, second only to the reader and more
+   than the writer, projection and filter combined. No issue exists for it.
+   Worth one before anyone starts A3.
+
 ## A2: ndjson slice 1, batch tokenization + key interning [M] [CORE]
 
 Depends on: A1.
@@ -27,14 +44,14 @@ Files: `engine/format/ndjson/` (reader, value parser), tests: `ndjson_test.go`, 
 
 Also owned here: the ndjson half of TC-022 residual. Width is currently bounded only indirectly by the per-line cap, the "property holds by accident" shape. Add an explicit width bound while in these files, plus a bomb test, and update the register row. Stream C explicitly excludes ndjson so this cannot land twice.
 
-Exit, numeric: read-ndjson wall on the 1 GiB transform 10.5s to 7.5s or better (share 63% to 50% or under). Differential, fuzz, alloc, batchtest suites green. Allocs per record not regressed. Register updated for the ndjson width bound.
+Exit, numeric: ~~read-ndjson wall on the 1 GiB transform 10.5s to 7.5s or better (share 63% to 50% or under)~~ **restated after A1**: read-ndjson wall 2.95s to 2.2s or better, tokenizer share of CPU 44% to 34% or under, measured against `docs/bench-profiles/2026-08-24-perf-baseline/transform.cpu.pprof`. `BenchmarkParse` in `engine/format/ndjson` is the fast inner-loop check; shift-bench is the one that counts. Differential, fuzz, alloc, batchtest suites green. Allocs per record not regressed from **0.00** (the transform is now genuinely zero-alloc in steady state, so any regression is visible immediately). Register updated for the ndjson width bound.
 
 ## A3: ndjson slice 2, SWAR/branchless structural scanning [L] [STRETCH]
 
 Depends on: A2 merged, A4 merged. This item is sprint-sized by itself; do not start it while core items are open.
 Refs: issue #1, target 2-3x parse throughput.
 
-Exit, numeric: 1 GiB transform total 16.6s to 11s or better, tokenizer share 40% or under, all A2 guards still green.
+Exit, numeric: ~~1 GiB transform total 16.6s to 11s or better, tokenizer share 40% or under~~ **restated after A1**: 1 GiB transform total 5.37s to 4.2s or better, tokenizer share of CPU 44% to 28% or under, all A2 guards still green.
 
 ## A4: governor-accounted aggregate merge [M] [CORE]
 
@@ -42,7 +59,16 @@ Depends on: A1. Runs parallel with A2 (different files).
 Refs: issue #3. Merge phase reserves unconditionally per partition; a skewed partition reaches ~2.5x watermark RSS at 1M groups. Issue names the fix: partition-size feedback (split oversized partitions on spill) and reserve-with-spill during merge.
 Files: `engine/stream/aggregate.go`, `engine/mem/governor.go`, `engine/spill/store.go`, tests `aggregate_test.go`, `aggregate_exact_test.go`.
 
-Exit: skewed 1M-group bench peak RSS bounded at watermark plus the fixed intercept (~17 MiB) plus one-batch slack, not ~2.5x watermark. Bench table row added. Register row appended for the new invariant ("merge-phase memory is governor-accounted") with a skew fixture that fails without the fix.
+Exit: skewed 1M-group bench peak RSS bounded at watermark plus the fixed intercept (~11 MiB after A1, not ~17) plus one-batch slack, not ~2.5x watermark. Bench table row added. Register row appended for the new invariant ("merge-phase memory is governor-accounted") with a skew fixture that fails without the fix.
+
+A1 adds a lever issue #3 does not name, and it is bigger than the one it does.
+The aggregate's 6.05 GiB of allocation at 1M groups is 2.61 GiB unpooled
+`bufio` segment buffers, a fresh 256 KiB reader/writer pair per spill segment
+via `spill.Store.StartSegment`. The CPU profile agrees: `syscall.rawsyscalln`
+is 35.95% flat, the largest leaf in the aggregate profile. At 1,000 groups,
+where nothing spills, the aggregate allocates nothing at all and peaks at
+11.3 MiB. The cost is the spill path, not the accumulator. Pool the buffers in
+the same pass.
 
 ## A5: concat ready-input-first multiplex [M] [STRETCH]
 

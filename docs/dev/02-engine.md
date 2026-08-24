@@ -480,10 +480,18 @@ runs without `continue-on-error`, the benchstat comparison keeping it. Worth
 knowing before treating a green build as evidence the memory bound held.
 
 `baseline` is the naive buffered implementation, kept deliberately: it
-quantifies what the engine saves (80×/2× at 256 MiB).
+quantifies what the engine saves (131×/2.1× at 256 MiB).
+
+The harness generates its input lazily inside `Read`, so it runs inside the
+read stage's timed region and its cost is billed to parsing. It formats by
+hand for that reason, byte-identically to the `fmt` version it replaced, held
+there by `TestGeneratorMatchesFmt` (TC-065). Do not reintroduce `fmt` on that
+path: it was 22% of the CPU profile and 100% of the reported allocations.
 
 ## Known follow-ups
 
-Tracked as GitHub issues #1–#3: tokenizer is 63% of transform cost, float
-parse allocates, aggregate merge accounting. Issue #4 (float sum precision) is
-closed by the exact accumulator above.
+Tracked as GitHub issues #1–#3: the tokenizer is 44% of transform cost (the
+read *stage* is 54%; the older 63% figure counted the harness's generator),
+float parse allocates, aggregate merge accounting. Issue #4 (float sum
+precision) is closed by the exact accumulator above. Numbers and profiles:
+`docs/bench-M1.md` under "Perf sprint baseline".

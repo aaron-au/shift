@@ -6,39 +6,91 @@
       "input_bytes": 16777216,
       "records_in": 211657,
       "records_out": 105829,
-      "wall_nanos": 225810291,
-      "wall_seconds": 0.225810291,
-      "mib_per_sec": 70.85593809362746,
-      "records_per_sec": 937322.2055676816,
-      "peak_rss_bytes": 14090240,
-      "heap_total_bytes": 33344016,
-      "bytes_per_record": 157,
-      "allocs_per_record": 7.996702211597065,
-      "gc_cycles": 12,
-      "spill_bytes": 0
+      "wall_nanos": 104560167,
+      "wall_seconds": 0.104560167,
+      "mib_per_sec": 153.02194381537282,
+      "records_per_sec": 2024260.347633148,
+      "peak_rss_bytes": 13189120,
+      "heap_total_bytes": 19777616,
+      "bytes_per_record": 93,
+      "allocs_per_record": 1.0005149841488823,
+      "gc_cycles": 7,
+      "spill_bytes": 0,
+      "ops": [
+        {
+          "name": "read-csv",
+          "nanos": 72711541,
+          "seconds": 0.072711541,
+          "share_of_wall": 0.6954038338519486,
+          "records_in": 211657,
+          "records_out": 211657
+        },
+        {
+          "name": "active-only",
+          "nanos": 3109005,
+          "seconds": 0.003109005,
+          "share_of_wall": 0.029734124276982073,
+          "records_in": 211657,
+          "records_out": 105829
+        },
+        {
+          "name": "write-ndjson",
+          "nanos": 28703298,
+          "seconds": 0.028703298,
+          "share_of_wall": 0.27451465336699393,
+          "records_in": 105829,
+          "records_out": 105829
+        }
+      ]
     },
     {
       "scenario": "csv",
       "input_bytes": 16777216,
       "records_in": 211657,
       "records_out": 105829,
-      "wall_nanos": 222730500,
-      "wall_seconds": 0.2227305,
-      "mib_per_sec": 71.8356938093346,
-      "records_per_sec": 950282.9652876458,
-      "peak_rss_bytes": 14188544,
-      "heap_total_bytes": 33343880,
-      "bytes_per_record": 157,
-      "allocs_per_record": 7.996740008598818,
-      "gc_cycles": 14,
-      "spill_bytes": 0
+      "wall_nanos": 104640500,
+      "wall_seconds": 0.1046405,
+      "mib_per_sec": 152.9044681552554,
+      "records_per_sec": 2022706.3135210555,
+      "peak_rss_bytes": 13320192,
+      "heap_total_bytes": 19772376,
+      "bytes_per_record": 93,
+      "allocs_per_record": 1.0004866363975677,
+      "gc_cycles": 8,
+      "spill_bytes": 0,
+      "ops": [
+        {
+          "name": "read-csv",
+          "nanos": 73039464,
+          "seconds": 0.073039464,
+          "share_of_wall": 0.6980037748290576,
+          "records_in": 211657,
+          "records_out": 211657
+        },
+        {
+          "name": "active-only",
+          "nanos": 2995912,
+          "seconds": 0.002995912,
+          "share_of_wall": 0.028630520687496715,
+          "records_in": 211657,
+          "records_out": 105829
+        },
+        {
+          "name": "write-ndjson",
+          "nanos": 28571085,
+          "seconds": 0.028571085,
+          "share_of_wall": 0.27304040978397465,
+          "records_in": 105829,
+          "records_out": 105829
+        }
+      ]
     }
   ],
   "summary": {
     "count": 2,
-    "median_wall_nanos": 224270395,
-    "median_mib_per_sec": 71.34581595148103,
-    "worst_peak_rss_bytes": 14188544
+    "median_wall_nanos": 104600333,
+    "median_mib_per_sec": 152.96320598531412,
+    "worst_peak_rss_bytes": 13320192
   },
   "rss_limit_bytes": 104857600,
   "rss_limited": true

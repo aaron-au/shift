@@ -4,6 +4,16 @@ Run 2026-07-19 on Apple M4 Max (darwin/arm64), Go 1.26.2, single pipeline
 (single core — parallelism arrives with the runner, ADR-0005). Reproduce
 with `engine/cmd/shift-bench`; the generator is deterministic.
 
+> **Read "Perf sprint baseline (2026-08-24)" at the end of this document
+> before quoting anything above it.** Until that date the bench harness
+> synthesised its input with `fmt.Appendf` inside the read stage's timed
+> region, so every figure here bills the engine for 22% of the CPU and all
+> of the allocations the harness spent making up data. The corrections all
+> run in the engine's favour. The sections are kept as written because the
+> ones marked "added 2026-08-04" reach conclusions about *shape* (RSS flat
+> with input size, spill decided by operator not volume) that the correction
+> does not touch.
+
 ## Exit criteria (ADR-0003) — all met
 
 > Transform a 1 GB stream with peak RSS bounded by the watermark
@@ -23,6 +33,11 @@ cardinality — it scales with distinct keys.
 
 The baseline is the same workload implemented the way the incumbents' data
 models behave: decode everything to `map[string]any`, transform, marshal.
+
+**Both columns of this table include harness overhead** and understate the
+engine. Quote the corrected figures in "Perf sprint baseline" instead: 131×
+memory, 0.00 against 55.0 allocs/record. The 7.4 allocs/record below were
+the bench generator's, not the engine's.
 
 | | Streaming engine | Buffered baseline | Factor |
 |---|---|---|---|
@@ -185,9 +200,9 @@ from the 80 MiB figure and is optimistic for this shape.
 | NDJSON parse vs `encoding/json` | 1.8× faster, ~0 vs 44 allocs/record |
 
 ## Known follow-ups
-- Float parsing allocates (`strconv.ParseFloat` needs a string); ~1 alloc/record on float-heavy schemas.
-- NDJSON read dominates pipeline cost (63%); tokenizer SIMD-style batching is the next lever.
-- Aggregate merge-phase memory should reserve against the governor with partition-size feedback.
+- Float parsing allocates (`strconv.ParseFloat` needs a string); ~1 alloc/record on float-heavy schemas. Still true, and now the only allocation left on the `csv` path: exactly 1.00 alloc/record.
+- ~~NDJSON read dominates pipeline cost (63%)~~ — the read *stage* is 54%, the tokenizer itself 44%. See "Perf sprint baseline". SIMD-style batching is still the next lever.
+- Aggregate merge-phase memory should reserve against the governor with partition-size feedback. Add buffer pooling to that: 2.61 GiB of the aggregate's 6.05 GiB is unpooled `bufio` segment buffers.
 - ~~Sum accumulates in float64~~ — done in ADR-0051; see below for the cost.
 
 ## Re-measured after ADR-0051 (2026-08-08)
@@ -232,3 +247,162 @@ more memory in exchange for sums that are correct. For a flow summing money that
 is not a trade at all — the previous number was cheaper because it was wrong.
 The sizing rule is what to plan against, and issue #3 (merge accounting) is
 still the lever that would move the constant.
+
+## Perf sprint baseline (2026-08-24)
+
+Everything above this line was measured with a harness that charged the
+engine for work the harness did. Read the correction first, then the table.
+
+### The harness was in the measurement
+
+`shift-bench` generates its input lazily inside `Read`, which the source
+calls inside the read stage's timed region. The generator used
+`fmt.Appendf`. So every cycle and every allocation it spent building a
+record was billed to parsing.
+
+The CPU profile of the 1 GiB `transform` put `fmt.(*pp).doPrintf` at 16.92%
+and the whole generator at 22.25% of samples. The allocation side was worse:
+the generator accounted for **all** of the 7.36 allocs/record the engine was
+credited with.
+
+The generator now formats by hand. Output is byte-identical, held there by
+`TestGeneratorMatchesFmt` against the original `fmt` format strings as
+oracle, so the workload has not changed and only the measurement moved.
+
+| 1 GiB transform | fmt generator | hand-rolled | |
+|---|---:|---:|---|
+| Wall | 6.49 s | **5.37 s** | 17% of wall was the harness |
+| Peak RSS (single run) | 24.3 MiB | **14.05 MiB** | 10 MiB was `fmt` buffers |
+| Heap total | 320.4 MiB | **8.30 MiB** | |
+| Allocs/record | 7.36 | **0.00** | all of it was the generator |
+| read-ndjson stage share | 62.4% | **54.2%** | |
+
+The corroboration is the `baseline` scenario, which shares the same
+generator: its allocs/record went 62.4 to 55.0. Exactly 7.4, the same figure
+the streaming side lost. Both sides of the 2026-07-19 streaming-vs-buffered
+table were carrying the identical harness overhead.
+
+So the zero-alloc steady state claimed in ADR-0003 and asserted by
+`engine/stream/alloc_test.go` is real and the end-to-end harness was hiding
+it. The engine allocates 8.3 MiB to run a 1 GiB transform, nearly all of it
+arena growth in the first few batches.
+
+Two headline figures elsewhere in this document are now understated in the
+engine's favour and should be quoted from here instead:
+
+- **Streaming vs buffered** (256 MiB, re-run today): 14.09 MiB against 1.85
+  GiB is **131x** less memory, not 80x, and 0.00 against 55.0 allocs/record
+  rather than 7.4 against 62.4. Wall is 1.47 s against 3.15 s, 2.1x, which
+  is the one number that barely moved.
+- **RSS flat with input size**: 14.05 MiB at 1 GiB and 14.12 MiB at 10 GiB.
+  Still flat, and 10 MiB lower than the figure the earlier runs reported.
+
+### The 63% tokenizer figure: confirmed as a stage, overstated as a tokenizer
+
+The follow-up note above says "NDJSON read dominates pipeline cost (63%)".
+That is right about the **stage** and wrong about the **tokenizer**, by
+roughly 19 points.
+
+1 GiB `transform`, CPU profile over three steady-state runs, 14.34 s of
+samples:
+
+| | cum | share |
+|---|---:|---:|
+| `ndjson.(*Reader).Next` (the whole read stage) | 7.56 s | 52.7% |
+| ... of which `parser.parseLine`, the tokenizer proper | 6.29 s | **43.9%** |
+| ... of which `generator.Read`, synthesising input | 0.73 s | 5.1% |
+| ... of which scanner and reader machinery | 0.54 s | 3.7% |
+| `Flatten` | 4.10 s | 28.6% |
+| `ndjson.(*Writer).Write` | 1.01 s | 7.0% |
+| `Project` | 0.99 s | 6.9% |
+
+`parser.string` alone is 16.74% flat, the single largest leaf in the
+profile. That is where A2's key interning and A3's structural scanning have
+to land.
+
+Take the generator out entirely and the tokenizer is 6.29 of 13.61 s of
+engine CPU, **46%**. Both framings are honest; 44% is its share of the
+process and 46% its share of the engine. Neither is 63%.
+
+The share holds at scale: the 10 GiB run puts read-ndjson at 54.2% of stage
+wall, the same as 1 GiB to one decimal place.
+
+### Baseline table
+
+Apple M4 Max, darwin/arm64, Go 1.26.6, single pipeline. Median of three runs
+after one untimed warmup, except the aggregate rows, which are single runs so
+their allocation profile lines up with the report.
+
+| Scenario (1 GiB) | Wall | Throughput | Peak RSS | Allocs/rec | Heap total | Spill |
+|---|---:|---:|---:|---:|---:|---:|
+| `transform` (4.89M rec) | **5.37 s** | 190.5 MiB/s · 910k rec/s | 14.05 MiB | 0.00 | 8.30 MiB | 0 B |
+| `csv` (13.00M rec) | **6.50 s** | 157.6 MiB/s · 1.98M rec/s | 15.81 MiB | 1.00 | 994 MiB | 0 B |
+| `aggregate` (1M groups, 2 MiB wm) | **7.03 s** | 145.7 MiB/s · 695k rec/s | 203.3 MiB | 7.61 | 6.05 GiB | 292 MiB |
+| `transform` (10 GiB, 48.5M rec) | 58.74 s | 174.3 MiB/s · 825k rec/s | 14.12 MiB | 0.00 | 8.30 MiB | 0 B |
+| `baseline` buffered (256 MiB) | 3.15 s | 81.3 MiB/s · 391k rec/s | 1.85 GiB | 55.00 | 1.92 GiB | 0 B |
+
+Per-stage share of the `transform` wall, which is the number A2 and A3 move:
+
+| Stage | Seconds | Share |
+|---|---:|---:|
+| read-ndjson | 2.95 | 54.2% |
+| flatten | 1.54 | 28.2% |
+| project | 0.44 | 8.1% |
+| write-ndjson | 0.44 | 8.1% |
+| active-only (filter) | 0.07 | 1.3% |
+
+Aggregate cardinality sweep, 1 GiB input at a 2 MiB watermark, directly
+comparable to the ADR-0051 table above:
+
+| Groups | Peak RSS (was) | Spill (was) | Wall (was) | Allocs/rec |
+|---|---:|---:|---:|---:|
+| 1,000,000 | **203.3 MiB** (202.0) | 291.7 MiB (291.7) | 7.03 s (8.98) | 7.61 |
+| 100,000 | **39.2 MiB** (36.6) | 279.4 MiB (279.4) | 6.40 s (7.49) | 6.83 |
+| 10,000 | **23.0 MiB** (22.3) | 162.3 MiB (162.3) | 6.74 s (6.46) | 3.94 |
+| 1,000 | **11.3 MiB** (17.4) | 0 B (0 B) | 3.75 s (4.86) | 0.00 |
+
+Spill bytes are byte-for-byte identical to the previous run, which is the
+check that the generator rewrite left the data alone. RSS is flat or a
+little higher at the top three rows and 6 MiB lower at 1,000 groups, where
+nothing spills and the only thing that changed is the harness.
+
+The sizing rule survives with a smaller intercept: **aggregate RSS is about
+11 MiB, plus another 11 MiB once spilling engages, plus ~182 B per distinct
+key.**
+
+### What the profiles say about A2, A3 and A4
+
+Three things worth knowing before the work starts.
+
+**A2 and A3's targets need restating.** They were written against 10.5 s of
+read-ndjson in a 16.6 s transform. Read-ndjson is 2.95 s in a 5.37 s
+transform today, and about 0.5 s of the old figure was the generator. The
+absolute-seconds targets in `.plans/02-stream-a-performance.md` are already
+met by a factor of three and mean nothing now. Judge A2 and A3 on the share
+(44% tokenizer, 54% stage) and on `BenchmarkParse`, not on the old seconds.
+
+**Flatten is the second lever and nobody has named it.** 28.2% of the
+transform, `Flatten.func2` at 6.00% flat, and it runs on every record before
+the filter drops half of them. It costs more than the writer, the projection
+and the filter combined. There is no issue for it.
+
+**Aggregate's cost is the spill path, not the accumulator.** At 1,000 groups
+the aggregate allocates nothing and peaks at 11.3 MiB. Turn spilling on and
+the allocation profile at 1M groups is:
+
+| | alloc_space | share |
+|---|---:|---:|
+| `bufio.NewWriterSize` via `spill.Store.StartSegment` | 1.29 GiB | 21.3% |
+| `bufio.NewReaderSize` during merge | 1.32 GiB | 21.8% |
+| `aggSource.observe` | 1.86 GiB flat | 30.8% |
+| `aggSource.mergePartition` | 1.21 GiB flat | 20.0% |
+
+A fresh 256 KiB buffer pair per spill segment, never pooled, is 2.61 GiB of
+the 6.05 GiB total. The CPU profile agrees about where the time goes:
+`syscall.rawsyscalln` is 35.95% flat, the largest leaf in the whole
+aggregate profile. Issue #3 is about merge-phase *reservation*, and it is
+correct, but pooling the segment buffers is a smaller change against a
+bigger number and it should land in the same pass.
+
+Profiles are archived in `docs/bench-profiles/2026-08-24-perf-baseline/`
+with the exact commands that produced them.
