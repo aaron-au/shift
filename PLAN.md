@@ -78,12 +78,12 @@ Postgres schema v1 (evolved from `docs/reference/schema-v0.sql`: accounts, runne
 OIDC auth + tenancy enforcement (generic OIDC via go-oidc; Dex in the bundle; break-glass token retained — ADR-0010), envelope-encrypted secrets with runner-pull resolution (`{"$secret":...}` refs; plaintext never at rest — ADR-0010), connector registry with Ed25519 artifact signing + fail-closed runner verification (`pkg/consign`, `runner/internal/connstore` — ADR-0011), HA scheduler with layered exactly-once (advisory lock + SKIP LOCKED + atomic tick + `sched:` idempotency keys; periodic lease sweep — ADR-0012), flow publish workflow (drafts; version 0 = published), hub dashboard (embedded, OIDC login), "just runs" compose bundle (`make up`: postgres + dex + certgen + hubd TLS + bootstrap seeding + runner with `SHIFT_REQUIRE_SIGNED=1`).
 **Exit met** (live walkthrough + e2e suite): compose up → Dex login → seeded demo flow → minutely schedule fired exactly once per tick → runner executed the registry-signed connector → telemetry on the dashboard. Proofs: `hub/e2e/{schedule,signed_artifact,secrets}_test.go` + two-account isolation and FireDue-contention store tests. Deferred deliberately: multi-tenant signup UX, connector version pinning in flow docs (M5), KMS KEK provider.
 
-### M5 — Flow model & studio API ✅ 2026-07-20 (M5b build deferred, designed)
-DAG flows (branch/merge, error handlers, parallel fan-out, sub-flows), mapping/transform authoring API (AI-friendly: flows and mappings are declarative JSON/YAML documents with a JSON-Schema), WASM (wazero) user transforms, webhook triggers with custom API endpoints on runners.
+### M5 — Flow model & studio API ✅ 2026-07-20 (M5b tier 1 built 2026-08-09)
+DAG flows (branch/merge, error handlers, parallel fan-out, sub-flows), mapping/transform authoring API (AI-friendly: flows and mappings are declarative JSON/YAML documents with a JSON-Schema), user transforms (scoped here as WASM/wazero; the build chose Starlark in-process instead — ADR-0052), webhook triggers with custom API endpoints on runners.
 
 M5 is milestone-scale, split into sub-milestones (each lands green through `make check`). Build order (chosen 2026-07-20 — operational + visual first, custom code last since it is "another step, not needed right now"): **M5a → M5e → M5c → M5d → M5b**.
 - **M5a — Flow model v2 (ADR-0013) ✅ 2026-07-20.** Step graph with typed outcome edges (`onSuccess`/`onComplete` happy path, `onFailure` error handler); linear form kept as sugar, both lower to one validated `Plan`; engine `OpError` for step-attributed error routing; per-step-id telemetry; runner routes a step failure to its dead-letter handler with a payload-free, secret-redacted error record. Deferred to later ADRs: parallel fan-out/merge/multi-sink, per-record routing, sub-flows.
-- **M5b — Custom code (ADR-0017) — designed, build deferred.** Two tiers: `starlark` inline transform (deterministic, fuel-metered, no fs/network; Starlark-guest-in-WASM/wazero per ADR-0001, `go.starlark.net` fallback decided at build) + `python` out-of-process step (connector subprocess pattern; uv, wheels-only, hash-pinned lockfile, internal proxy index, signed bundles in the registry). Step types `starlark`/`python`/`subflow` are reserved in `pkg/flowdoc` (parsed, rejected until built). Lowest-priority M5 capability, "last option not the go-to" — fully specced so the build is a clean pick-up. Studio stays low/no-code first.
+- **M5b — Custom code (ADR-0017). Tier 1 ✅ 2026-08-09 (ADR-0052); tier 2 deferred.** `starlark` is a real step type: `runner/internal/starlarkop`, in-process on `go.starlark.net`, fuel-metered, no I/O, no `load()` (so there is no supply chain to attack), deterministic because at-least-once makes a varying transform a correctness bug, values adapted over `record.Value` rather than materialised, exact decimal arithmetic in-script, script errors redacted from hub-visible reports, and refused unless `SHIFT_ALLOW_CODE_STEPS=1`. **It is not WASM.** ADR-0017 deferred the runtime choice to build time and ADR-0052 made it in-process: wazero would isolate an interpreter bug from the runner, but not the script author from anything, because the author already controls the flow that runs there — and a wasm crossing plus marshalling per record is the one cost that would make the step too slow to use on the hot path. The step type names the language, not the sandbox, so mutually untrusting tenants on one runner can move it later without touching a flow document. Tier 2 `python` stays out-of-process (connector subprocess pattern; uv, wheels-only, hash-pinned lockfile, internal proxy index, signed bundles in the registry) and unbuilt; `subflow` is still reserved in `pkg/flowdoc` (parsed, rejected). Studio stays low/no-code first.
 - **M5c — Test-mode per-step data capture (ADR-0014) ✅ 2026-07-20.** Live streaming was cut (product decision): test mode reads results from the runner on completion and overlays them (M5d canvas). Delivered the substrate — an engine `Sampler` hook capturing a bounded, secret-redacted sample of each stage's output; runner-side, ephemeral, opt-in (`?capture=1`); `GET /api/tasks/{id}/capture` + inline on the dashboard. Deferred (enterprise): durable **encrypted** payload store + retention TTL + right-to-erasure + Splunk/OTel push + prod-capture audit-gating.
 - **M5d — Studio authoring API + webhook triggers + per-hub connector capability policy** (scope: API + read-only graph view, not a full drag-drop builder; order policy → webhooks → studio):
   - **M5d-1 — connector capability policy (ADR-0015) ✅ 2026-07-20.** Per-deployment allow/deny (`SHIFT_HUB_CONNECTOR_ALLOW`/`_DENY`); disallowed connectors rejected at deploy (422), hidden from list, 404 on resolve. Name-based (capability-metadata deferred); per-deployment (per-tenant deferred).
@@ -95,11 +95,13 @@ M5 is milestone-scale, split into sub-milestones (each lands green through `make
 tiered benchmark, test-mode data capture, connector capability policy,
 webhook/direct execution end-to-end (proven live on the bundle), hub-authored
 webhook config synced to runners, and the read-only studio graph view.
-Custom code (M5b) is designed (ADR-0017) with the build deferred as the
-lowest-priority, "last option" capability.
+Custom code (M5b) was designed here (ADR-0017) and deferred as the
+lowest-priority, "last option" capability; tier 1 was built on 2026-08-09
+under ADR-0052.
 
 **Deferred out of M5 (pick up as their own tasks, ADR-backed where noted):**
-- Custom-code **build** — `starlark` + `python` tiers (ADR-0017).
+- Custom-code **build** — the `python` tier (ADR-0017). `starlark` came out of
+  this list on 2026-08-09 (ADR-0052).
 - **Sub-flows** and a true **parallel-fan-out / merge / multi-sink DAG**
   (ADR-0013 deferred these; the current engine is single-path pull); also
   per-record content routing.
@@ -258,14 +260,18 @@ watched Usage metering + Audit — all confirmed on the real stack (+ studio
 screenshots). One bug found+fixed (descriptor base64 UTF-8 mojibake in the
 studio, `b64utf8`).
 
-## Future milestones (post-M6, not yet scheduled)
+## Post-M6 — work outside the milestone sequence
 
-- **The inbound gateway (ADR-0038) — a third application, `shift-gateway`.**
+Not a queue of future milestones. Most of it has shipped, so each entry carries
+its own date; the ones still open say so.
+
+- **The inbound gateway (ADR-0038) — a third application, `shift-gateway` ✅
+  2026-08-06.**
   Aaron's call (2026-08-04), and it reverses the ingress half of ADR-0016.
-  Runners host a public authenticated surface today; that is backwards, because
+  Runners hosted a public authenticated surface; that was backwards, because
   the runner is the highest-value target in the system (plaintext secrets, live
   payload, connector subprocesses) while the hub holds ciphertext and metadata.
-  The gateway becomes the **sole publicly reachable component**: TLS
+  The gateway is now the **sole publicly reachable component**: TLS
   termination, caller authentication (token / mTLS / provider HMAC), filtering
   (IP allowlists, required headers, size caps, the ADR-0021 rate limiter), and
   routing to an available runner using the ADR-0030 group/label placement the
@@ -282,9 +288,25 @@ studio, `b64utf8`).
 
   Net effect: **runners bind privately in every topology**, and a customer
   without Kubernetes gets a load balancer they do not have to build. Cost: a
-  third binary to version and ship, and a latency hop that must be *measured* —
-  estimated well under 1 ms on a LAN from the ~200 µs trigger-path fixed cost,
-  which is what decides whether synchronous request-reply survives it.
+  third binary to version and ship, and a latency hop.
+
+  **Shipped:** `gateway/` (`gateway/cmd/gatewayd`, stdlib-only by depguard
+  rule), the runner side in `runner/internal/gwclient`, hub adoption and config
+  push in `hub/internal/{gwsync,gwpush}`, and `deploy/k8s/20-gateway.yaml`,
+  where it serves under a deny-ALL-egress NetworkPolicy — the DMZ claim run
+  rather than asserted. Doc: `docs/dev/09-gateway.md`.
+
+  **The hop was measured** (`docs/bench-gateway.md`, all figures over the mTLS
+  that ships): **0.22 ms p50 and 0.71 ms p99** of platform overhead against an
+  instant backend at one caller, which is the row with nothing to mis-estimate.
+  One gateway sustained **20,066 req/s over HTTP/2 and 27,130 over HTTP/1.1**,
+  0 transport errors, shedding to 503 past capacity by design. Read those as
+  gateway *dispatch*, not work done: ~9,300 real executions/sec on a single
+  runner is the number to quote for that. So synchronous request-reply survives
+  the hop with room to spare, which is the question the estimate stood in for.
+  Where the cost actually shows up is the tail under concurrency: at 64
+  concurrent callers HTTP/2 costs ~0.7 ms p50 over HTTP/1.1 and a p99 of
+  16.85 ms against 5.50 ms.
 
 - **Replay and resume (ADR-0037) — restart without a payload lake.** Three
   distinct properties the category conflates: **chunk** (ADR-0036: N tasks, no
@@ -301,16 +323,38 @@ studio, `b64utf8`).
   resumable source.
 
 
-- **Hub RBAC (issue #16) — milestone-sized, BLOCKED on the central identity/
-  account platform.** The hub is **open access** today: a minimal `users.role
-  ∈ {admin,viewer}` model exists but JIT-provisions every OIDC user as `admin`
-  (migration 0002 `DEFAULT 'admin'`) and has only two coarse tiers. Real RBAC
-  (what roles exist, who holds them, custom vs standard) is the central
-  platform's responsibility — building it in the hub re-creates the
-  account-management surface the hub explicitly is NOT ([[shift-hub-is-task-control]]).
-  Likely shape: fixed standard tiers on the hub assigned from OIDC claims,
-  least-privilege default; custom roles live in the central platform. Decision
-  deferred (Aaron, 2026-07-21) — needs its own milestone + that platform.
+- **Hub authorization (ADR-0054, issue #16) ✅ 2026-08-23.** This entry read
+  "BLOCKED on the central identity/account platform" for a month, and half of
+  that was right. Real RBAC — what roles exist, who may define them, custom
+  versus standard — is the central platform's job, and building it in the hub
+  re-creates the account-management surface the hub explicitly is NOT
+  ([[shift-hub-is-task-control]]). What the deferral never justified was the
+  state it left behind: `users.role` defaulted to `admin` (migration 0002) and
+  `UpsertUserByOIDC` provisioned on first sight of a verified token, so a
+  tenant-wide Entra directory or a Google login with no hosted-domain rule was
+  a public admin signup form. 63 routes shared one undivided `admin`, and
+  `SetUserRole` existed with no route calling it. An external review rated it
+  critical on 2026-08-23 and it was separated from the platform question the
+  same day.
+
+  Built: `identity_grants` (migration `0024_authorization.sql`) is the
+  membership list — `(account_id, issuer, match_kind, match_value, role)`
+  matched subject, then verified email, then group, most-privileged-wins within
+  the group kind. **No grant means 403 and no user row**, because JIT-writing a
+  row for a valid-but-unauthorized token is a database write an attacker
+  chooses. Routes require one permission from `hub/internal/perm`, never a
+  role, split where damage differs: `flows:write` ≠ `flows:publish`, and
+  `secrets:write`/`users:admin` are admin-only. Bootstrap is the break-glass
+  token or `SHIFT_HUB_BOOTSTRAP_ADMIN`, inert once any grant exists; the
+  migration backfills a subject grant per existing user, so an upgrade changes
+  nothing except that no new stranger joins. Proof is the negative case
+  (TC-044/TC-045).
+
+  **Still deferred to the central platform:** custom and tenant-defined roles,
+  invitations, SCIM, delegation, and per-flow or per-connector ACLs. Accounts
+  remain one-per-deployment in practice. The line ADR-0054 draws is narrower
+  than RBAC and is the part that could not wait — authenticated is not
+  authorized, and admin is not one thing.
 - **Base connector library** — turn the platform into real integration
   workloads. Started 2026-07-21 (Aaron's call, after RBAC deferred). Shipped:
   - **sftp ✅ (v0.2.0)** — full SFTP verb set under the ADR-0024 operation
@@ -366,16 +410,27 @@ studio, `b64utf8`).
   build/probe hash join that **grace-hash spills** to the single `spill.Store`
   above the watermark — bounded by the largest partition, not total
   cardinality. Runner executes it; the studio draws it. v2/linear documents are
-  the degenerate single-chain DAG and run byte-identically. Open gaps carried
-  as issues: nested/mixed topologies (#59), test-mode capture on DAG flows
-  (#60), per-branch idempotency keys (#61).
+  the degenerate single-chain DAG and run byte-identically.
 
-- **Connections — reusable connector configuration (ADR-0034), in progress.**
+  **The three gaps it shipped with are now closed** — ADR-0029 records the
+  closure and the amendment behind it. Nested and mixed topologies (#59):
+  `runner/internal/service/dag.go` compiles any validated DAG into segments
+  joined at tee/router/merge, and the claim was falsified before it was true —
+  a generated corpus found five executor defects, one of which delivered wrong
+  records with no error at all (§2f of the conformance register). Test-mode
+  capture on DAG flows (#60): `runner/internal/service/capture_dag_test.go`,
+  including the bound holding per branch rather than per flow. Per-branch
+  idempotency keys (#61): `pkg/flowdoc/idempotency_test.go` — fan-out sinks get
+  distinct stable keys, a single sink keeps the bare task key, and a built-in
+  terminal does not perturb a real sink's.
+
+- **Connections — reusable connector configuration (ADR-0034) ✅ 2026-08-07.**
   Endpoint + credentials authored once per account, referenced by name from any
   verb node, so SFTP `get` then `delete` on the same server stops meaning two
   copies of the same host and secret. Model layer + hub store/API/deploy checks
-  + runner merge-then-resolve are in (#50, #52, #58); the studio picker is the
-  remaining piece. A node may not restate a key its connection supplies — that
+  + runner merge-then-resolve (#50, #52, #58), and the studio picker that was
+  the last piece — `connectionPicker` plus a Connections window in
+  `hub/internal/api/ui.html`. A node may not restate a key its connection supplies — that
   is a 422, not a silent override. Connection configs travel with
   `{"$secret":…}` intact; substitution stays runner-side.
 

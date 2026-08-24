@@ -56,6 +56,7 @@ func bytesAllocated() uint64 {
 // malformed document at a server that sent a perfectly well-formed one. Worse,
 // truncation that happens to leave well-formed XML is silent data loss.
 func TestAnOversizedResponseIsRejectedAsOversizedNotAsMalformed(t *testing.T) {
+	allowLocalEgress(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/xml")
 		fl, _ := w.(http.Flusher)
@@ -86,6 +87,7 @@ func TestAnOversizedResponseIsRejectedAsOversizedNotAsMalformed(t *testing.T) {
 // one byte past the limit to detect overflow, so this pins the off-by-one:
 // nothing legitimate may be rejected for being exactly as large as allowed.
 func TestAResponseExactlyAtTheLimitIsStillAccepted(t *testing.T) {
+	allowLocalEgress(t)
 	const head = `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><r><pad>`
 	const tail = `</pad><v>42</v></r></s:Body></s:Envelope>`
 	const total = 64 << 10
@@ -113,6 +115,7 @@ func TestAResponseExactlyAtTheLimitIsStillAccepted(t *testing.T) {
 // must never size a buffer: a 1 GiB claim on a 200-byte body has to cost 200
 // bytes of memory and fail fast.
 func TestADeclaredContentLengthNeverSizesTheBuffer(t *testing.T) {
+	allowLocalEgress(t)
 	var lc net.ListenConfig
 	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -159,6 +162,7 @@ func TestADeclaredContentLengthNeverSizesTheBuffer(t *testing.T) {
 // compressed side, or read the body before limiting it, and 1 MB of upload
 // buys a gigabyte of runner memory.
 func TestAGzipBombIsBoundedByTheResponseLimit(t *testing.T) {
+	allowLocalEgress(t)
 	var out bytes.Buffer
 	zw, _ := gzip.NewWriterLevel(&out, gzip.BestCompression)
 	_, _ = io.WriteString(zw, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><r><pad>`)
@@ -198,6 +202,7 @@ func TestAGzipBombIsBoundedByTheResponseLimit(t *testing.T) {
 // An endpoint that trickles forever must not pin the runner slot (ADR-0005).
 // The call timeout covers reading the body, not just the headers.
 func TestATricklingEndpointIsStoppedByTheCallTimeout(t *testing.T) {
+	allowLocalEgress(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/xml")
 		w.WriteHeader(http.StatusOK)
@@ -275,6 +280,7 @@ func TestTheCallBoundsAreFiniteForEveryConfig(t *testing.T) {
 // Measured before the depth bound: 7,518 gzipped bytes did exactly that, from
 // inside the 16 MiB response cap. Depth is the dimension a byte cap cannot see.
 func TestADeeplyNestedResponseIsRefusedRatherThanKillingTheProcess(t *testing.T) {
+	allowLocalEgress(t)
 	var body bytes.Buffer
 	body.WriteString(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>`)
 	// 200k is deliberate: deep enough to be far past the bound, shallow enough
@@ -309,6 +315,7 @@ func TestADeeplyNestedResponseIsRefusedRatherThanKillingTheProcess(t *testing.T)
 // fires on a real envelope, so this pins a depth well past anything a WS-*
 // stack produces.
 func TestOrdinaryNestingIsUnaffectedByTheDepthBound(t *testing.T) {
+	allowLocalEgress(t)
 	var body bytes.Buffer
 	body.WriteString(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><r>`)
 	const depth = 64

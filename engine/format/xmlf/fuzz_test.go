@@ -67,6 +67,8 @@ func FuzzReader(f *testing.F) {
 // from. And "@attr"/"#text" fields are the element's own scalar data, which
 // live in the same element, not a child of it.
 func elementDepth(v record.Value) int {
+	//exhaustive:ignore
+	// Depth is a property of the containers; every scalar is a leaf at depth 0.
 	switch v.Kind() {
 	case record.KindMap:
 		deepest := 0

@@ -49,26 +49,46 @@ type Connection struct {
 	Config    json.RawMessage `json:"config"`
 }
 
+// Grant is the task-scoped secret capability the hub issued for this attempt
+// (ADR-0055). Its zero value means "this path holds no grant yet" — the
+// runner-direct paths (webhook, direct execute, synchronous run, gateway
+// ingress) have no lease, so their Fetch declares the execution to the hub and
+// spends the intent the hub authorizes for it.
+//
+// It is a distinct type from hubclient.TaskGrant, with identical fields, so
+// this package keeps its one dependency (flowdoc) and stays a pure document
+// transform. Call sites convert with an ordinary struct conversion.
+type Grant struct {
+	ID    string
+	Token string
+}
+
 // Fetch retrieves, in ONE hub round trip, the named connections plus every
 // secret the task needs — including those the connections themselves
 // reference, which the runner cannot name until it has them. Asking for
 // connections and then for their secrets would be two sequential calls,
 // doubling hub latency on precisely the request-reply and webhook paths
 // that exist to avoid it (ADR-0035 §3).
-type Fetch func(ctx context.Context, connections, secrets []string) (map[string]Connection, map[string]string, error)
+//
+// The grant and the flow name are POSITIONAL arguments rather than state the
+// implementation reads from somewhere (ADR-0055 Consequences). A capability
+// carried ambiently is a capability a new code path inherits by accident; this
+// way a path that does not know which attempt it is resolving for cannot be
+// written at all.
+type Fetch func(ctx context.Context, grant Grant, flowName string, connections, secrets []string) (map[string]Connection, map[string]string, error)
 
 // FetchFrom adapts a hub client's ResolveTaskConfig to Fetch. It lives here
 // so every caller wires the binder the same way and none has to know the
 // shape of the hub response.
 func FetchFrom[C any](
-	resolve func(ctx context.Context, connections, secrets []string) (map[string]C, map[string]string, error),
+	resolve func(ctx context.Context, grant Grant, flowName string, connections, secrets []string) (map[string]C, map[string]string, error),
 	convert func(C) Connection,
 ) Fetch {
 	if resolve == nil {
 		return nil
 	}
-	return func(ctx context.Context, connections, secrets []string) (map[string]Connection, map[string]string, error) {
-		raw, values, err := resolve(ctx, connections, secrets)
+	return func(ctx context.Context, grant Grant, flowName string, connections, secrets []string) (map[string]Connection, map[string]string, error) {
+		raw, values, err := resolve(ctx, grant, flowName, connections, secrets)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -99,7 +119,14 @@ func New(fetch Fetch) *Binder { return &Binder{fetch: fetch} }
 // The caller MUST pass the returned values to the service as
 // SubmitOpts.SecretValues; that is what keeps them out of results, logs
 // and capture samples.
-func (b *Binder) Apply(ctx context.Context, doc *flowdoc.Document) (*flowdoc.Document, []string, error) {
+//
+// grant is the capability the hub issued for THIS attempt (ADR-0055). The
+// queue path passes the one that came with its lease; the runner-direct paths
+// pass the zero value and their Fetch declares the execution, taking whatever
+// the hub authorizes for this runner. Either way it is a value handed in at
+// the call site, so a new execution path cannot silently inherit another
+// attempt's authority.
+func (b *Binder) Apply(ctx context.Context, grant Grant, doc *flowdoc.Document) (*flowdoc.Document, []string, error) {
 	conns := doc.Connections()
 	refs, err := doc.SecretRefs()
 	if err != nil {
@@ -114,7 +141,7 @@ func (b *Binder) Apply(ctx context.Context, doc *flowdoc.Document) (*flowdoc.Doc
 
 	fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	defer cancel()
-	connections, values, err := b.fetch(fctx, conns, refs)
+	connections, values, err := b.fetch(fctx, grant, doc.Name, conns, refs)
 	if err != nil {
 		return nil, nil, err
 	}

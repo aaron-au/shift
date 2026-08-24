@@ -49,7 +49,9 @@ is wrong in the same PR.
 - `docs/REVIEW-2026-07.md` + `_archive/` — the 2025 prototype, why it was
   restarted, and the lessons register. Read §3 before "improving" anything
   back toward v0 patterns.
-- `09-gateway.md` — the inbound gateway: the optional, DMZ-deployable public front door (ADR-0038).
+- `../security/threat-model.md` — assets, trust boundaries, assumed adversaries,
+  and the honest gap table. Read it before claiming a security property in a PR
+  description; if the gap table disagrees with the code, one of them is wrong.
 
 Alongside these, `../deployment-topology.html` is a **one-page operator
 reference**: every communication channel and the direction it is opened in,

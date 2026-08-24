@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aaron-au/shift/engine/record"
+	"github.com/aaron-au/shift/sdk"
 )
 
 // sendSink sends one email per incoming record. Each Write opens a fresh,
@@ -20,6 +21,9 @@ import (
 type sendSink struct {
 	cfg config
 	now func() time.Time // injectable clock for deterministic Date in tests
+	// sent counts messages across the whole task, so each one has a stable
+	// ordinal for its Message-ID under a re-dispatched attempt (ADR-0002).
+	sent int
 }
 
 func (s *sendSink) Open(_ context.Context, config []byte) error {
@@ -30,6 +34,17 @@ func (s *sendSink) Open(_ context.Context, config []byte) error {
 		s.now = time.Now
 	}
 	return nil
+}
+
+// messageID is stable across attempts when the runner injected the task's
+// idempotency key, and random otherwise. Sending an email is the side effect
+// this platform cannot take back, and at-least-once delivery means a
+// re-dispatched attempt sends it again — see stableMessageID.
+func (s *sendSink) messageID() string {
+	if s.cfg.IdempotencyKey == "" {
+		return messageID(s.cfg.From)
+	}
+	return stableMessageID(s.cfg.From, s.cfg.IdempotencyKey, s.sent)
 }
 
 func (s *sendSink) Write(ctx context.Context, b *record.Batch) error {
@@ -51,10 +66,11 @@ func (s *sendSink) Write(ctx context.Context, b *record.Batch) error {
 		} else {
 			body = substitute(body, rec)
 		}
-		msg := buildMessage(s.cfg.From, s.cfg.To, s.cfg.Cc, subject, body, s.now())
+		msg := buildMessage(s.cfg.From, s.cfg.To, s.cfg.Cc, subject, body, s.messageID(), s.now())
 		if err := sendOne(cl, bareAddr(s.cfg.From), rcpts, msg); err != nil {
 			return err
 		}
+		s.sent++
 	}
 	return cl.Quit()
 }
@@ -83,9 +99,17 @@ func (s *sendSink) dial(ctx context.Context) (*smtp.Client, error) {
 				_ = cl.Close()
 				return nil, fmt.Errorf("smtp: starttls: %w", err)
 			}
-		} else if !s.cfg.AllowLocal {
+		} else if !s.cfg.AllowLocal || !sdk.LocalEgressAllowed() {
+			// Sending the message (and, below, the credentials) in the clear
+			// takes BOTH halves: the document's allow_local and the
+			// deployment's grant. It is a different privilege from "which
+			// hosts are reachable" and a larger one — the mail body is
+			// payload, on the wire, to every hop. validate() has already
+			// refused a document that asks without the grant; this check keeps
+			// the rule true here on its own terms.
 			_ = cl.Close()
-			return nil, errors.New("smtp: server does not advertise STARTTLS (set allow_local to send without it)")
+			return nil, errors.New("smtp: server does not advertise STARTTLS; sending without it needs " +
+				"allow_local in the flow AND " + sdk.EnvAllowLocalEgress + "=1 in the runner's environment")
 		}
 	}
 	if s.cfg.Username != "" {

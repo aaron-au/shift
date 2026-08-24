@@ -16,6 +16,9 @@
 #
 # Optional:
 #   RUNNER_AUTH="user:pass"   # if the control surface has Basic auth enabled
+#                             # (the `make up` bundle: shift:shift-dev-only —
+#                             # it binds off-loopback, and runnerd refuses to
+#                             # start that way unauthenticated, TC-042)
 #   EVIDENCE_DIR=...          # override evidence output dir
 #
 set -euo pipefail

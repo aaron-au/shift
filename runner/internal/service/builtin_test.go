@@ -199,18 +199,26 @@ func TestMissingSinkConnectorFails(t *testing.T) {
 	}
 }
 
-// TestSecretRedactedFromTaskError: a resolved secret that leaks into an engine
-// error (here the coerce error quotes the offending value) is masked before
-// the error is recorded — the task record travels to the hub (ADR-0010).
+// TestSecretRedactedFromTaskError: a resolved secret that leaks into an error
+// is masked before the error is recorded — the task record travels to the hub
+// (ADR-0010).
+//
+// The vehicle is a CONFIG string echoed by an error, which is where a resolved
+// secret actually lives: a DSN, a URL with a token, an endpoint. It used to be
+// a coerce error quoting the record's value, and that stopped working for a
+// good reason — engine errors no longer quote payload at all (TC-036), so the
+// secret never reached the error and the mask could not be observed. The
+// redactor is still needed: it covers the config half, which the payload rule
+// does not touch.
 func TestSecretRedactedFromTaskError(t *testing.T) {
 	const secret = "sk-live-do-not-log" //nolint:gosec // G101: test fixture standing in for a resolved secret, not a real credential
 	svc := newBuiltinService(t, Options{})
-	doc := hookDoc("hook-secret", []flow.Op{
-		{Type: "coerce", Rules: []flow.CoerceRule{{Field: "token", To: "int"}}},
-	}, flowdoc.DiscardSink)
+	// The sink connector name is the config string the error echoes back.
+	doc := hookDoc("hook-secret", nil, "")
+	doc.Sink = flow.Endpoint{Connector: secret, Action: "put"}
 
 	tk, err := svc.RunSync(doc, SubmitOpts{
-		WebhookBody:  ndjsonBody(`{"token":"` + secret + `"}`),
+		WebhookBody:  ndjsonBody(`{"n":1}`),
 		SecretValues: []string{secret},
 	})
 	if err != nil {
@@ -225,8 +233,36 @@ func TestSecretRedactedFromTaskError(t *testing.T) {
 	if !strings.Contains(tk.Error, "***") {
 		t.Errorf("error = %q, want the secret masked", tk.Error)
 	}
+}
+
+// TestPayloadNeverReachesTheTaskError is the other half, and the one the
+// redactor cannot provide: a value that is NOT a declared secret — an ordinary
+// customer's data — must not reach the task error either, because the task
+// record is sent to the hub and stored durably (ADR-0016, TC-036). The
+// redactor masks a known list; payload is unknown by definition.
+func TestPayloadNeverReachesTheTaskError(t *testing.T) {
+	const marker = "4111111111111111-CARD"
+	svc := newBuiltinService(t, Options{})
+	doc := hookDoc("hook-payload", []flow.Op{
+		{Type: "coerce", Rules: []flow.CoerceRule{{Field: "token", To: "int"}}},
+	}, flowdoc.DiscardSink)
+
+	tk, err := svc.RunSync(doc, SubmitOpts{WebhookBody: ndjsonBody(`{"token":"` + marker + `"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tk.State != task.StateFailed {
+		t.Fatalf("state = %s, want failed", tk.State)
+	}
+	if strings.Contains(tk.Error, marker) || strings.Contains(tk.Error, marker[:12]) {
+		t.Fatalf("payload reached the task error, which the hub stores: %q", tk.Error)
+	}
+	// Stripping the value must not strip the diagnosis.
 	if !strings.Contains(tk.Error, "op0") {
 		t.Errorf("error = %q, want the failing step id", tk.Error)
+	}
+	if !strings.Contains(tk.Error, "token") {
+		t.Errorf("error = %q, want the field that failed", tk.Error)
 	}
 }
 

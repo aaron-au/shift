@@ -66,6 +66,13 @@ services:
       SHIFT_HUB_OIDC_CLIENT_ID: shift-hub
       SHIFT_HUB_OIDC_CLIENT_SECRET: shift-dev-client-secret
       SHIFT_HUB_OIDC_REDIRECT_URL: https://localhost:8400/auth/callback
+      # A verified IdP identity is no longer admitted on sight (ADR-0054): a
+      # grant has to name it. This seeds the FIRST one — Dex's demo user — and
+      # is inert on every boot after, because it only fires when no grant
+      # exists at all. Without it the bundle's Dex login would be refused with
+      # "this identity has no access", which is the correct new behaviour and a
+      # confusing first impression.
+      SHIFT_HUB_BOOTSTRAP_ADMIN: admin@example.com
     volumes:
       - bootstrap:/bootstrap
     ports:
@@ -103,7 +110,35 @@ services:
       # registry — the whole supply chain is exercised on every boot.
       SHIFT_REQUIRE_SIGNED: "1"
       SHIFT_CONNECTOR_CACHE: /var/lib/shift/connectors
+      # Permission for connectors to reach local/internal addresses. A flow's
+      # `allow_local` is only a REQUEST; this is the grant, and it lives in the
+      # runner's environment because reaching the internal network is a
+      # DEPLOYMENT decision, not something a flow document should be able to
+      # assert (ADR-0054 now bounds who may author one, but authoring a flow
+      # still must not carry the authority to switch a network guard off).
+      #
+      # Set here deliberately: a single-box self-hosted bundle is precisely the
+      # deployment where internal targets are the legitimate case. Everything an
+      # author points at here — `postgres:5432`, another container on this
+      # network, a service on the host — is an address the guard blocks by
+      # default. The bundled `demo` flow is gen -> discard and does not need it;
+      # the first flow anyone writes in the studio will.
+      #
+      # A cloud or multi-tenant deployment should NOT set this: there the
+      # runner's neighbours are the metadata endpoint, the Kubernetes API and
+      # other tenants' services, and unset (= refused) is the posture you want.
+      SHIFT_ALLOW_LOCAL_EGRESS: "1"
+      # All interfaces, because the published port below has to reach it —
+      # and therefore so can every other container on this network. The
+      # control API executes supplied flows, registers webhooks and serves
+      # capture samples, so runnerd REFUSES to start on a non-loopback bind
+      # with no users configured; there is no warn-and-serve mode.
       SHIFT_LISTEN: 0.0.0.0:8340
+      # Dev-bundle-only credential: user "shift", password "shift-dev-only",
+      # role admin. Non-secret by intent, same policy as every other value in
+      # this file (see deploy/README.md). `$$` is compose's escape for a
+      # literal `$`, which bcrypt hashes are full of.
+      SHIFT_RUNNER_USERS: "shift:$$2a$$10$$wwA4i6pPMlJEv1VaCivqCOC9XZFJX7k1zy4qfsGRimaSeDZoJwbM2:admin"
     volumes:
       - bootstrap:/bootstrap
       - runner_cache:/var/lib/shift

@@ -107,6 +107,9 @@ func TestJSONReaderMalformed(t *testing.T) {
 }
 
 func scalarStr(v record.Value) string {
+	//exhaustive:ignore
+	// A test helper for the scalars these cases use; anything else renders as its
+	// kind name, which is what makes an unexpected kind visible in the failure.
 	switch v.Kind() {
 	case record.KindString:
 		return v.String()

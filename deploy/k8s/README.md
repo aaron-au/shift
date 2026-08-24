@@ -78,6 +78,13 @@ kubectl config current-context
 
 If that is not `minikube`, do not drop the `--context` flags.
 
+The repo enforces this for agents rather than trusting the paragraph above:
+`.claude/hooks/require-minikube.sh` is a `PreToolUse` hook that denies any
+`kubectl`/`helm`/`argocd`-style command whose effective context is not in the
+allowlist, resolving the context the same way the client would. Set
+`SHIFT_KUBE_CONTEXTS=kind-shift,minikube` if your local cluster is not
+minikube.
+
 ## Install
 
 ```sh

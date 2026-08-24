@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -37,8 +38,12 @@ import (
 type ExecReporter func(t task.Task, trigger string)
 
 // maxWebhookBody bounds an inbound webhook payload (buffered before async
-// execution).
+// execution). Over the cap is a refusal (413), never a truncated prefix.
 const maxWebhookBody = 8 << 20
+
+// maxWebhookDoc bounds a webhook REGISTRATION body — the flow document, not a
+// payload.
+const maxWebhookDoc = 4 << 20
 
 // maxResponseBody bounds the body a synchronous @response execution may
 // return, mirroring the inbound cap: the result is collected before the reply
@@ -147,7 +152,14 @@ func Handler(svc *service.Service, o Options) http.Handler {
 		// queued ones and must be resolved identically — passing a
 		// reference through would reach the connector as an object where
 		// a value belongs (ADR-0010).
-		doc, opts.SecretValues, err = binder.Apply(r.Context(), doc)
+		//
+		// The zero Grant is the whole point on this path (ADR-0055 §3): there
+		// is no lease, so there is no capability to pass. The binder's fetch
+		// declares the execution to the hub and takes whatever the hub is
+		// willing to authorize for this runner — a published, currently
+		// exposed version of that flow, or nothing. The runner cannot
+		// authorize itself; the hub owns the secrets.
+		doc, opts.SecretValues, err = binder.Apply(r.Context(), bind.Grant{}, doc)
 		if err != nil {
 			writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("secret resolution: %w", err))
 			return
@@ -173,7 +185,10 @@ func Handler(svc *service.Service, o Options) http.Handler {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		doc, secretValues, err := binder.Apply(r.Context(), doc)
+		// Zero Grant: no lease on the synchronous path either, so the binder's
+		// fetch declares the execution and spends the intent the hub issues
+		// for it (ADR-0055 §3).
+		doc, secretValues, err := binder.Apply(r.Context(), bind.Grant{}, doc)
 		if err != nil {
 			writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("secret resolution: %w", err))
 			return
@@ -248,7 +263,18 @@ func Handler(svc *service.Service, o Options) http.Handler {
 			Document json.RawMessage `json:"document"`
 			Token    string          `json:"token"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+		// MaxBytesReader rather than LimitReader for the same reason as the
+		// trigger below: the cap must be a refusal, not a silent clip. A
+		// decoder happens to error on a truncated object, so this one was not
+		// executing half a document — but it answered 400 "unexpected EOF" for
+		// a size problem, which sends the operator looking at the wrong thing.
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxWebhookDoc)).Decode(&req); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				writeErr(w, http.StatusRequestEntityTooLarge,
+					fmt.Errorf("webhook document exceeds the %d byte limit", maxWebhookDoc))
+				return
+			}
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
@@ -301,8 +327,22 @@ func Handler(svc *service.Service, o Options) http.Handler {
 			writeErr(w, http.StatusUnauthorized, errors.New("invalid webhook token"))
 			return
 		}
-		body, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBody))
+		// MaxBytesReader, not LimitReader: a LimitReader at exactly the cap
+		// returns the first maxWebhookBody bytes with NO error, so an oversized
+		// body was accepted as if it were the whole payload and executed —
+		// half a record, half a JSON document, silently. Truncating a payload
+		// and running it is worse than refusing it, because nothing downstream
+		// can tell the difference. Over the cap is now 413 and no task.
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookBody))
 		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				// Size only — the body is the payload, and an error never
+				// quotes what it rejected (TC-036).
+				writeErr(w, http.StatusRequestEntityTooLarge,
+					fmt.Errorf("webhook body exceeds the %d byte limit", maxWebhookBody))
+				return
+			}
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
@@ -315,7 +355,12 @@ func Handler(svc *service.Service, o Options) http.Handler {
 				return
 			}
 		}
-		doc, secretValues, err := binder.Apply(r.Context(), doc)
+		// Zero Grant: a webhook fires outside the queue, so there is no lease
+		// to carry one and the binder's fetch declares the execution instead
+		// (ADR-0055 §3). The document came FROM the hub's webhook sync, so the
+		// hook that delivered it IS the assignment the hub checks, and the
+		// intent resolves cleanly.
+		doc, secretValues, err := binder.Apply(r.Context(), bind.Grant{}, doc)
 		if err != nil {
 			writeErr(w, http.StatusUnprocessableEntity, fmt.Errorf("secret resolution: %w", err))
 			return
@@ -402,9 +447,6 @@ func permFor(r *http.Request) (auth.Permission, bool) {
 	}
 }
 
-// reportWhenDone spawns a best-effort watcher that reports a direct
-// execution to the hub once it reaches a terminal state. No-op when there
-// is no reporter (standalone runner).
 // reportNow delivers an already-terminal task's metadata to the hub without
 // blocking the caller. The synchronous run path uses it: the reply must not
 // wait on a control-plane round trip (ADR-0035 §3).
@@ -465,7 +507,14 @@ func validHookToken(r *http.Request, wantHash string) bool {
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		// The status line is already on the wire, so the response cannot be
+		// corrected — but a body that was truncated or never encoded must not
+		// pass for a successful reply. The caller sees a short read; this is
+		// what tells the operator why.
+		slog.Warn("response encoding failed", "event", "api.encode_failed",
+			"status", code, "error", err.Error())
+	}
 }
 
 func writeErr(w http.ResponseWriter, code int, err error) {

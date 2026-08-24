@@ -50,8 +50,15 @@ own log files has taken that decision away.
 
 Every record carries `component` and `version`. Lifecycle records carry a
 stable `event` name (`runner.registered`, `runner.cert.renewed`,
-`task.completed`, `hub.started`, `gateway.config.applied`, …) — **alert on
+`task.completed`, `hub.started`, `gateway.adopted`, …) — **alert on
 `event`, never on `msg`**, which is prose for humans and free to change.
+
+A configuration push is logged from both ends and neither end calls it
+"applied": the hub emits `gateway.pushed` on success and `gateway.push_failed`
+otherwise, and the gateway emits `gateway.config_rejected` when it refuses one.
+The rejection is the alertable half, because a gateway that rejects a push
+keeps serving the policy it already holds.
+
 Context keys are spelled one way platform-wide: `runner`, `flow`, `task`,
 `request`, `gateway`, `connector`, `account`, `duration_ms`, `error`.
 
@@ -77,7 +84,15 @@ cross-plane correlation — a follow-up on #7.
 
 - `shift_<component>_<subject>[_<unit>]` — component is `hub` or `runner`.
   Counters end `_total`; byte gauges end `_bytes`; second gauges end
-  `_seconds`.
+  `_seconds`. An operator filters, groups and pages by prefix, so a metric
+  under the wrong one is invisible to every query written for its component.
+- **One metric is a deliberate exception**: `shift_flow_stops_total` carries
+  `flow` where a component belongs, because ending on a `@stop` terminal is a
+  property of the flow rather than of the runner that happened to execute it
+  (ADR-0031 §3). It is not a precedent. `pkg/shiftlog`'s metrics conformance
+  test pins the prefix per registration site and holds that one name in an
+  explicit `prefixExceptions` allowlist, so a second exception has to be argued
+  for in a diff rather than slipped in.
 - **Labels are low-cardinality only:** state, connector, action, route,
   realm. **Never** `task_id`, `trace_id`, flow-version, or any unbounded
   value as a metric label — those belong on spans (Stage 2), not metrics.
@@ -93,6 +108,11 @@ Runner (`shift_runner_*`): `governor_budget_bytes`, `governor_used_bytes`,
 `tasks_waiting`, `tasks_submitted_total`, `tasks_completed_total`,
 `tasks_failed_total`, `records_in_total`, `connector_in_use{connector}`,
 `ratelimited_total{class}` (M6c).
+
+The runner also exports `shift_flow_stops_total` — flows that ended on a
+deliberate `@stop` terminal, a **subset** of `tasks_completed_total` rather than
+a peer of it, so `completed + failed` still totals every terminal task
+(ADR-0031 §3, and the exception noted above).
 
 Hub also exports `shift_hub_ratelimited_total{class}` (M6c, ADR-0021).
 

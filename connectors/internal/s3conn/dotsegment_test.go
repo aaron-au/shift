@@ -26,6 +26,7 @@ func cfgWith(t *testing.T, key, extra string) []byte {
 }
 
 func TestADotSegmentIsRefusedLoudlyWhenACustomEndpointIsConfigured(t *testing.T) {
+	allowLocalEgress(t)
 	ctx := context.Background()
 	for _, key := range []string{
 		"../../etc/passwd",
@@ -80,6 +81,7 @@ func TestTheSameKeysAreAcceptedAgainstAWS(t *testing.T) {
 // SEGMENT, not about dots. A key called `report..final` or `v1.2..3/data` is
 // ordinary and no proxy would rewrite it.
 func TestAKeyThatMerelyContainsDotsIsStillAccepted(t *testing.T) {
+	allowLocalEgress(t)
 	ctx := context.Background()
 	for _, key := range []string{"report..final.ndjson", "v1.2..3/data.ndjson", "a/b..c/d.ndjson", "...", "..x/y"} {
 		t.Run(key, func(t *testing.T) {

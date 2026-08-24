@@ -29,8 +29,8 @@ running.
 request occupies a registry entry, a delivery timeout, and a goroutine on both
 the gateway and the runner, for as long as the *slowest backend in the flow*
 takes to answer. The benchmark shows this plainly (`docs/bench-gateway.md`):
-against the `legacy-200ms` backend the same gateway that serves 26,852 req/s
-against an instant backend serves 239. The gateway is not the bottleneck there —
+against the `legacy-200ms` backend the same gateway that serves 20,066 req/s
+against an instant backend serves 232. The gateway is not the bottleneck there —
 it is simply being asked to hold hands for 200 ms at a time. Aaron's framing
 (2026-08-04): *this would mean less locking on the gateway and align with our
 standard.*

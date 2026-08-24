@@ -120,6 +120,52 @@ type Task struct {
 	// Captured holds per-step INPUT/OUTPUT samples when capture is enabled
 	// (test mode). Runner-only, redacted, ephemeral (evicted with the task).
 	Captured []StepCapture `json:"captured,omitempty"`
+
+	// Verified holds one report per @verify node (ADR-0053 §6): how many
+	// records passed, how many were rejected, and under which rules. Unlike
+	// Captured this is NOT runner-only — it rides the execution report to the
+	// hub, which is safe precisely because it carries no values.
+	Verified []VerifyReport `json:"verified,omitempty"`
+}
+
+// VerifyReason identifies WHY records were rejected: the field and the schema
+// keyword that rejected it.
+//
+// Both halves are metadata. A field path comes from the schema the author
+// pinned in the flow document, and a rule is a JSON Schema keyword from a
+// fixed vocabulary. The failing VALUE is deliberately absent — this report is
+// stored by the hub, which holds no payload (ADR-0016, ADR-0053 §6). An author
+// who needs the values has test-mode capture (ADR-0014): bounded, redacted,
+// runner-only and ephemeral, which is the right set of properties for looking
+// at payload and the reason it is not reinvented here.
+type VerifyReason struct {
+	Path string `json:"path"`
+	Rule string `json:"rule"`
+}
+
+// VerifyReasonCount is one reason and how many violations carried it. A
+// record failing three rules contributes three violations and ONE rejection.
+type VerifyReasonCount struct {
+	VerifyReason
+	Count int64 `json:"count"`
+}
+
+// VerifyReport is one @verify node's account of a run.
+//
+// It is counts, so its size is bounded by the SCHEMA rather than by the
+// traffic: a million rejections produce the same report as ten.
+type VerifyReport struct {
+	Step     string `json:"step"`
+	In       int64  `json:"in"`
+	Passed   int64  `json:"passed"`
+	Rejected int64  `json:"rejected"`
+	// Reasons is ordered most-frequent first.
+	Reasons []VerifyReasonCount `json:"reasons,omitempty"`
+	// Overflow counts violations dropped from the breakdown once the distinct
+	// (path, rule) set hit its cap — possible only where paths come from the
+	// DATA (additionalProperties, array items). The totals above stay exact;
+	// saying so beats a silently truncated table that reads as complete.
+	Overflow int64 `json:"overflow,omitempty"`
 }
 
 // NewID returns a 16-byte random hex task id.
@@ -190,6 +236,9 @@ func (s *Store) Add(t *Task) {
 // retireGauge decrements the in-flight gauge for a task leaving state st.
 // Terminal states hold no gauge, so they retire to nothing.
 func (s *Store) retireGauge(st State) {
+	//exhaustive:ignore
+	// Terminal states hold no gauge, so they retire to nothing — stated in the doc
+	// comment above.
 	switch st {
 	case StateWaiting:
 		s.totals.Waiting--
@@ -244,7 +293,11 @@ func (s *Store) Update(id string, fn func(*Task)) {
 		}
 	case StateFailed:
 		s.totals.Failed++
-	default:
+	case StateWaiting:
+		// Nothing transitions BACK to waiting — it is the state a task is
+		// created in. Named rather than left to a default so that adding a
+		// State fails this switch instead of silently leaking the gauge that
+		// retireGauge just decremented.
 	}
 }
 

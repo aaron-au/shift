@@ -1,19 +1,27 @@
 # Release/scheduled supply-chain tier (ADR-0006 amendment 2026-07-21).
 #
-# STUB — NOT wired into the merge gate. Runs only on release tags and manual
-# dispatch, never on push/PR, so it cannot block ordinary development. Each job
-# is a candidate from the 2026-07-21 tooling review; enable them one at a time
-# once the prerequisites (digest-pinned bases, pinned protoc, CodeQL validated
-# on the go.work layout) are met.
+# STUB — NOT wired into the merge gate, and no longer wired to release tags
+# either. **workflow_dispatch only**: it runs when a human asks for it and at
+# no other time. Each job is a candidate from the 2026-07-21 tooling review;
+# enable them one at a time under dispatch once the prerequisites are met
+# (pinned protoc for proto-drift, CodeQL validated on the go.work layout).
 #
-# BEFORE FIRST REAL RUN: pin every third-party action to a full commit SHA
-# (supply-chain hygiene, ADR-0006) — the tag refs below are marked TODO.
+# The `push: tags: ["v*"]` trigger was REMOVED (2026-08-23). A stub whose own
+# steps still say TODO does not get to run automatically on a release tag: the
+# first `v*` tag would have executed four third-party actions at `@master` /
+# `@main` — mutable refs, this repository's token, nobody's review. Every action
+# below is now pinned to a full commit SHA, and the trigger comes back as the
+# LAST step, once each job has been green under dispatch, not before.
+#
+# Pinning rule (ADR-0006): `uses:` is a full 40-hex commit SHA plus a `# vX.Y.Z`
+# comment. Enforced by scripts/check-action-pins.sh in `make check`; refreshing
+# a pin is documented in docs/dev/08-release-ops.md.
 name: supply-chain
 
 on:
   workflow_dispatch: {}
-  push:
-    tags: ["v*"]
+  # push:                # re-add `tags: ["v*"]` only once every job below is
+  #   tags: ["v*"]       # green under dispatch (see the header note)
   # schedule:            # optional weekly drift/scan once the jobs are trusted
   #   - cron: "0 6 * * 1"
 
@@ -45,14 +53,16 @@ jobs:
 
   image-scan:
     # Build the OCI images and scan for OS/package CVEs (govulncheck only covers
-    # Go deps). Pin base images by digest in deploy/docker/ before relying on it.
+    # Go deps). The bases in deploy/docker/Dockerfile are digest-pinned, so what
+    # this scans is exactly what a release ships — a tag-pinned base would make
+    # the result true only for whatever the tag pointed at that morning.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - name: Build images
         run: make images VERSION=scan
-      - name: "Trivy scan (TODO: pin action SHA)"
-        uses: aquasecurity/trivy-action@master # TODO: pin to a release SHA
+      - name: Trivy scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: shift/hubd:scan
           severity: HIGH,CRITICAL
@@ -63,8 +73,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - name: "hadolint (TODO: pin action SHA)"
-        uses: hadolint/hadolint-action@master # TODO: pin to a release SHA
+      - name: hadolint
+        uses: hadolint/hadolint-action@2a66e89f53d0771bb131a7fa31f3136336094aa6 # v3.4.0
         with:
           dockerfile: deploy/docker/Dockerfile
 
@@ -79,11 +89,11 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: "1.26.x"
-      - name: "Init CodeQL (TODO: pin action SHA)"
-        uses: github/codeql-action/init@main # TODO: pin to a release SHA
+      - name: Init CodeQL
+        uses: github/codeql-action/init@db488ddef3bf6cb639b32c2e9a7c0a7ea8271d28 # v4.37.8
         with:
           languages: go
       - name: Build
         run: make build
-      - name: "Analyze (TODO: pin action SHA)"
-        uses: github/codeql-action/analyze@main # TODO: pin to a release SHA
+      - name: Analyze
+        uses: github/codeql-action/analyze@db488ddef3bf6cb639b32c2e9a7c0a7ea8271d28 # v4.37.8

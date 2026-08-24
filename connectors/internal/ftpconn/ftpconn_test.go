@@ -119,6 +119,7 @@ func (c fakeConn) Quit() error { return nil }
 // --- source (get) ---
 
 func TestGetSourceReadsNDJSON(t *testing.T) {
+	allowLocalEgress(t)
 	fs := newFakeFS()
 	fs.files["/in.ndjson"] = []byte("{\"i\":1}\n{\"i\":2}\n{\"i\":3}\n")
 
@@ -150,6 +151,7 @@ func TestGetSourceReadsNDJSON(t *testing.T) {
 }
 
 func TestGetSourceReadsCSV(t *testing.T) {
+	allowLocalEgress(t)
 	fs := newFakeFS()
 	fs.files["/in.csv"] = []byte("i\n1\n2\n3\n")
 
@@ -189,6 +191,7 @@ func TestGetSourceMissingFile(t *testing.T) {
 // --- sink (put) ---
 
 func TestPutSinkRoundTrip(t *testing.T) {
+	allowLocalEgress(t)
 	fs := newFakeFS()
 	s := &putSink{dial: fs.dialer()}
 	ctx := context.Background()
@@ -228,6 +231,7 @@ func TestPutSinkRoundTrip(t *testing.T) {
 }
 
 func TestPutSinkTransferErrorAbortsRename(t *testing.T) {
+	allowLocalEgress(t)
 	fs := newFakeFS()
 	fs.storErr = errors.New("boom: connection reset")
 	s := &putSink{dial: fs.dialer()}
@@ -249,6 +253,7 @@ func TestPutSinkTransferErrorAbortsRename(t *testing.T) {
 // --- list ---
 
 func TestListSource(t *testing.T) {
+	allowLocalEgress(t)
 	fs := newFakeFS()
 	fs.entries = []*ftp.Entry{
 		{Name: "a.txt", Type: ftp.EntryTypeFile, Size: 10},
@@ -318,6 +323,7 @@ func runOp(t *testing.T, op opKind, dial dialFunc, cfg string) record.Value {
 }
 
 func TestOps(t *testing.T) {
+	allowLocalEgress(t)
 	fs := newFakeFS()
 	dial := fs.dialer()
 
@@ -385,6 +391,7 @@ func TestOpKindName(t *testing.T) {
 // --- config validation ---
 
 func TestConfigValidation(t *testing.T) {
+	allowLocalEgress(t)
 	cases := map[string]struct {
 		cfg     string
 		wantErr bool

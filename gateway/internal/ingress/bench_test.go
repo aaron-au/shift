@@ -291,7 +291,7 @@ func (r *rig) serveOnce(cl *http.Client, id string, rnd *rand.Rand, b backend, o
 // writes a line per 503 and per delivery timeout, and at the request rates
 // below that is both noise and measurable I/O in the hot path.
 func discardLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError + 1}))
+	return slog.New(slog.DiscardHandler)
 }
 
 // BenchmarkGatewayRequestReply measures the full caller-visible round trip

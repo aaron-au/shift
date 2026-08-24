@@ -193,6 +193,8 @@ func (j *joinSource) buildTable(ctx context.Context) error {
 			if kv.IsNull() {
 				continue // a null key never equi-matches (SQL semantics)
 			}
+			//exhaustive:ignore
+			// A guard, not a dispatch: it rejects the two kinds that cannot be a join key.
 			switch kv.Kind() {
 			case record.KindList, record.KindMap:
 				return fmt.Errorf("join: build key %s is a container", j.spec.RightKey)

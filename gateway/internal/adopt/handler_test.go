@@ -21,7 +21,7 @@ import (
 )
 
 func quietLogger() *slog.Logger {
-	return slog.New(slog.NewJSONHandler(io.Discard, nil))
+	return slog.New(slog.DiscardHandler)
 }
 
 // peer synthesises the verified connection state the TLS layer would produce.

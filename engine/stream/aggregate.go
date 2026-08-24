@@ -224,6 +224,8 @@ func (a *aggSource) consume(ctx context.Context) error {
 
 func (a *aggSource) observe(rec record.Value) error {
 	kv, _ := a.spec.Key.Get(rec) // missing key aggregates under null
+	//exhaustive:ignore
+	// A guard, not a dispatch: it rejects the two kinds that cannot be a group key.
 	switch kv.Kind() {
 	case record.KindList, record.KindMap:
 		return fmt.Errorf("aggregate: group key %s is a container", a.spec.Key)
@@ -287,6 +289,11 @@ func (ac *accum) observe(op AggOp, v record.Value) error {
 		if err := ac.extend(op, v); err != nil {
 			return err
 		}
+	case AggCount:
+		// Counted by the caller before it looks the value up, because COUNT is
+		// the one aggregate that does not need one. Named here rather than left
+		// to a default so that adding an AggOp fails this switch instead of
+		// silently counting.
 	}
 	ac.seen = true
 	ac.count++

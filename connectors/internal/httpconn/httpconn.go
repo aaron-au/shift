@@ -19,14 +19,18 @@ import (
 func Connector() sdk.Connector {
 	return sdk.Connector{
 		Name:    "http",
-		Version: "0.2.0",
-		// behaviour-change, not compatible: the config only GAINED an optional
-		// field, but the connector no longer lets the transport inflate a gzip
-		// response without limit. A response that used to stream now fails if
-		// it inflates past max_decompression_ratio (default 100x), and a
-		// Content-Encoding we never offered is refused instead of being handed
-		// to the parser. Same config, different behaviour — which is exactly
-		// what this class is for (ADR-0047).
+		Version: "0.3.0",
+		// behaviour-change, not compatible, on two counts. The config only
+		// GAINED an optional field, but (a) the connector no longer lets the
+		// transport inflate a gzip response without limit — a response that
+		// used to stream now fails if it inflates past
+		// max_decompression_ratio (default 100x), and a Content-Encoding we
+		// never offered is refused instead of being handed to the parser; and
+		// (b) a non-2xx error no longer quotes the response BODY, only the
+		// status. That body is payload and this error is stored durably by the
+		// hub, which never holds payload (ADR-0016, TC-036). Same config,
+		// different behaviour — which is exactly what this class is for
+		// (ADR-0047).
 		Compat: "behaviour-change",
 		Meta: &sdk.ConnectorMeta{
 			Description: "Stream records from an HTTP GET (NDJSON) and POST records to an HTTP endpoint. SSRF-guarded.",
@@ -69,7 +73,7 @@ const configSchema = `{
         "token": {"type": "string", "title": "Token", "x-shift-secret": true}
       }
     },
-    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (SSRF guard off)", "default": false},
+    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (SSRF guard off)", "description": "Only effective when the DEPLOYMENT permits it: an operator must set SHIFT_ALLOW_LOCAL_EGRESS=1 in the runner's environment. Without that, a flow setting this is refused when it is configured.", "default": false},
     "timeout_seconds": {"type": "integer", "title": "Timeout (seconds)", "description": "Bounds the whole request including reading the response body", "default": 300},
     "max_decompression_ratio": {"type": "integer", "title": "Max decompression ratio", "description": "Refuse a gzip response that inflates to more than this many bytes per wire byte", "default": 100}
   }
@@ -87,9 +91,10 @@ type commonConfig struct {
 		Pass  string `json:"pass"`
 		Token string `json:"token"`
 	} `json:"auth"`
-	// AllowLocal permits internal-network targets — loopback, link-local,
+	// AllowLocal REQUESTS internal-network targets — loopback, link-local,
 	// unspecified, RFC1918/ULA private, and CGNAT (off by default: SSRF guard,
-	// ADR-0007, issue #5). Self-hosted runners set it to reach internal APIs.
+	// ADR-0007, issue #5). It is not a grant: the deployment decides, via
+	// sdk.EnvAllowLocalEgress, and validate refuses the document otherwise.
 	AllowLocal bool `json:"allow_local"`
 	// TimeoutSeconds bounds the WHOLE request — connect, redirects and every
 	// byte of the response body (http.Client.Timeout), not just the headers.
@@ -105,6 +110,13 @@ type commonConfig struct {
 func (c *commonConfig) validate() error {
 	if c.URL == "" {
 		return errors.New("http: url is required")
+	}
+	// allow_local asks to switch the SSRF guard off; only the deployment can
+	// say yes (sdk.EnvAllowLocalEgress). Checked here rather than in the
+	// dialer so the flow is refused when it is configured, with an error that
+	// names what an operator has to change.
+	if err := sdk.RequireLocalEgress("http", c.AllowLocal); err != nil {
+		return err
 	}
 	if c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = 300
@@ -160,9 +172,9 @@ func (c *commonConfig) client() *http.Client {
 			}
 			switch {
 			case ip.IsLoopback(), ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast(), ip.IsUnspecified():
-				return fmt.Errorf("http: refusing %s (loopback/link-local; set allow_local for dev use)", ip)
+				return fmt.Errorf("http: refusing %s (loopback/link-local; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 			case ip.IsPrivate(), cgNAT.Contains(ip):
-				return fmt.Errorf("http: refusing %s (private/internal range; set allow_local to reach internal targets)", ip)
+				return fmt.Errorf("http: refusing %s (private/internal range; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 			}
 			return nil
 		},

@@ -20,11 +20,25 @@ internal/connpool      connector subprocess pool (reuse, health, idle-reap)
 internal/task          task model + in-memory result ring (dashboard state)
 internal/service       THE core: admission → pool → pipeline → results; benchmark
 internal/api           HTTP API + embedded dashboard (go:embed ui.html)
+internal/auth          control-surface authentication + the role/permission Guard
+                       (see "Control-surface auth" below)
+internal/ratelimit     per-process token-bucket limiter; today's only class is
+                       webhook ingress, keyed {hook, client IP}
+internal/telemetry     OTel meter behind a Prometheus exporter → GET /metrics
+                       (M6a, ADR-0020); values read the in-memory service
+                       snapshot, so no payload and no secrets
+internal/webhook       in-memory registry of direct-execution hooks: name →
+                       parsed flow document + SHA-256 of the per-hook token
+internal/starlarkop    the `starlark` code step (ADR-0052) — fuel-metered,
+                       no I/O, off unless SHIFT_ALLOW_CODE_STEPS=1
+internal/bind          connection merge + {"$secret":…} substitution on every
+                       execution path (see "M4b" below)
 internal/hubclient     HTTP client for the hub control API (ADR-0009);
                        M4b: secret resolve, artifact resolve/fetch, trusted keys,
                        CA trust (SHIFT_HUB_CA_FILE), persisted credentials
 internal/leaseloop     hub intake (M3b): lease → submit → heartbeat → report;
                        M4b: per-task {"$secret":…} resolution before Submit
+internal/gwclient      gateway intake (ADR-0038): outbound long-poll per gateway
 internal/connstore     M4b (ADR-0011): fetch signed connector artifacts from the
                        hub registry, verify Ed25519+SHA-256 fail-closed, cache
                        content-addressed, re-hash on every use
@@ -70,6 +84,66 @@ internal/connstore     M4b (ADR-0011): fetch signed connector artifacts from the
   The connector-vs-connection mismatch check runs here as well as at
   deploy: connections are not versioned (ADR-0034 open question 3), so a
   connection can be re-pointed after a deploy passed.
+
+- **Task grants (ADR-0055)**: the resolve call now carries a capability, not
+  just a runner credential. `Binder.Apply(ctx, grant, doc)` and
+  `bind.Fetch(ctx, grant, flowName, connections, secrets)` take it as a
+  **positional argument** rather than reading it from the client or the
+  context. That is the point: a capability carried ambiently is one a new
+  execution path inherits by accident, and here a path that does not know
+  which attempt it is resolving for does not compile.
+
+  Two ways a path obtains one:
+
+  - **Queued work** gets it free. `Lease` returns `grant: {"id","token"}`
+    beside the task; `hubclient.LeasedTask.Grant` carries it (`json:"-"` —
+    it is a sibling in the response, never a field in the durable task) and
+    `leaseloop.execute` passes it straight into `Apply`. Exactly **one**
+    `Apply` per attempt: the grant is single-use, so a second resolution is
+    refused. A re-dispatched attempt claims again and gets a new one.
+  - **Runner-direct paths** (webhook, `/api/flows/execute`,
+    `/api/flows/run`, gateway ingress) hold no lease, so they pass the
+    **zero** `bind.Grant{}` and their `Fetch` — wired in `cmd/runnerd` —
+    declares the execution first. It mints an invocation id, calls `POST
+    /api/v1/executions/intent {id, flow_name}`, and spends the returned
+    intent on `POST /api/v1/task-grants {execution_id, …}`.
+
+  The runner does not choose which flow it may run, and does not choose
+  which version. Both used to be its word: the grant endpoint took a
+  runner-supplied flow name and authorized it against the union of every
+  stored version, drafts included. An adversarial review on 2026-08-23
+  showed what that meant — a stolen runner credential minted capabilities
+  for any flow in the tenant, and anyone with `flows:write` could put a
+  reference in an unpublished draft and reach every runner's secrets
+  through it.
+
+  Now the hub answers from what it knows: is there a published version, and
+  does this hub currently hand that flow to *this* runner (an enabled
+  webhook, or a gateway route whose selector the runner's hub-asserted
+  labels satisfy). It pins that version into a one-time, two-minute,
+  runner-bound intent, and the grant comes from that one document.
+
+  Two consequences worth stating plainly. **Two round trips instead of
+  one**, but only for documents that reference a secret or a connection —
+  `bind.Apply` still returns early and calls nothing when there are
+  neither, so the gateway accept path is untouched. And **a lost
+  capability**: a document POSTed straight at this runner resolves secrets
+  only if its flow name matches a published, exposed flow, and it gets that
+  published version's scope rather than its own. Running an unpublished
+  draft with live secrets goes through the queue now, where the lease is
+  the assignment. A standalone runner with no hub behaves exactly as
+  before — `ErrNoResolver`, because there is nothing to resolve against.
+
+  Every request carries `X-Shift-Task-Grant: <id>.<token>`
+  (`Client.doWithGrant`, deliberately a separate method from `do` so a
+  variadic could not let a resolve call compile without one). The token is
+  plaintext, lives in memory for one attempt, and is never logged, written
+  to disk, or wrapped into an error — it is held to the same rule as the
+  values it unlocks.
+
+  **Wire-breaking:** a runner older than this cannot resolve against a
+  post-ADR-0055 hub (403 on all three routes). Upgrade hub and runners
+  together.
 - **Signed connectors**: with `-hub` set, `connstore.Ensure` becomes the
   pool's locator. Order: operator `-connector-dir` first (local trust,
   unchanged dev workflow), registry second. `SHIFT_REQUIRE_SIGNED=1`
@@ -97,19 +171,39 @@ Declarative JSON — deliberately plain data (AI/developer-friendly, no DSL):
     {"type": "flatten", "sep": "_"},
     {"type": "project", "fields": [{"path": "$.id"}, {"out": "city", "path": "$.address_city"}]},
     {"type": "aggregate", "key": "$.region",
-     "aggs": [{"op": "count", "out": "n"}, {"op": "sum", "path": "$.amount", "out": "total"}]}
+     "aggs": [{"op": "count", "out": "n"}, {"op": "sum", "path": "$.amount", "out": "total"}]},
+    {"type": "map", "maps": [{"out": "label", "concat": ["region-", "$.region"]}]}
   ],
   "sink": {"connector": "http", "action": "post",
            "config": {"url": "https://internal/rollups"}}
 }
 ```
 
-Validation is **eager** (submit time): paths compile, op shapes check,
-filter values must be scalars. Compilation (`flow.Apply`) maps ops 1:1
-onto engine operators; filter comparisons are `eq/ne` on scalars
-(`EqualScalar`) and `gt/gte/lt/lte` via `record.Compare`; a path miss fails the
-predicate (missing ≠ null), and so does an unorderable pair (a number against a
-string, or a NaN) rather than an invented ordering.
+`map` is the assignment op: each entry writes one value at a dotted output path,
+sourced from `from` (a path), `const`, or `concat` (literals plus `$`-prefixed
+paths), with an optional `default` for a missing/null source and an optional
+inline `to` coercion. Each field names exactly one source, and no two output
+paths may collide — including the case where one is a prefix of the other,
+because writing `a` and `a.b` in one op means the second has nowhere to land.
+
+Validation is **eager** (submit time): paths compile and op shapes check.
+Compilation (`flow.Apply`) maps ops 1:1 onto engine operators. The filter
+grammar is nine comparisons plus a presence test, all of it validated by one
+shared `flowdoc.validatePredicate` so router routes accept exactly the same
+expressions:
+
+| `op` | Compiles to |
+|---|---|
+| `eq` / `ne` | `Value.EqualScalar` against the literal |
+| `gt` / `gte` / `lt` / `lte` | `record.Compare`, so int and decimal stay exact |
+| `contains` / `startsWith` / `endsWith` | `strings.Contains`/`HasPrefix`/`HasSuffix`; the literal must validate as a **string**, and a non-string on the record side simply does not match |
+| `exists` | the path resolves to a non-null value |
+
+`exists` is the one form that takes **no** `value` — every other comparison
+needs a scalar literal, and `flowdoc.ScalarValue` rejects anything that is not
+one. A path miss fails the predicate (missing ≠ null), and so does an
+unorderable pair (a number against a string, or a NaN) rather than an invented
+ordering.
 
 ### The `starlark` step (ADR-0052)
 
@@ -179,6 +273,35 @@ stream itself to more than one place. Three step types:
 - `merge` — `inputs: [a, b, …]` with `mode: concat` (unordered union) or
   `mode: join` (keyed, `on: {left, right}`, `type: inner|left`, matched
   build record nested under `as` so field names never collide).
+- `verify` — `schema` (a pinned JSON Schema) + `valid` and `invalid`
+  (ADR-0053). A router with two arms whose predicate is `engine/schema`, so it
+  adds a node and **no execution concept**: the arms conserve records exactly
+  as a router's do.
+
+**Three things about `verify` are the design, not detail.**
+
+*The `invalid` arm is mandatory.* "Recover from bad data" with nowhere to put
+it is "lose bad data quietly", and quietly is the property being removed. An
+author who wants rejects dropped wires `@discard` — which reads as a decision.
+The reject destination is an ordinary edge to an ordinary sink, so the platform
+gains no store, no retention policy and no new place customer data can rest.
+
+*The schema is compiled at PUBLISH, not per record.* A schema that failed to
+compile and was treated as "nothing matches" would route 100% of traffic to the
+reject arm and look exactly like the supplier having broken their contract —
+the one diagnosis this node exists to make. `flowdoc` compiles it during
+validation, so a bad schema is a 422 while editing.
+
+*The report is counts.* Each verify node contributes `{in, passed, rejected}`
+plus rejections keyed by **(field path, rule)** — `required`, `enum`,
+`minimum`. Paths and rule names are metadata, so this travels to the hub with
+the execution report; the failing VALUES never do (ADR-0016). Its size is
+bounded by the schema rather than the traffic: a million rejections produce the
+same report as ten. The one exception is a schema whose paths come from the
+data (`additionalProperties`, array items), which is why the breakdown has a
+cap and an explicit `overflow` count rather than a silent truncation. Values
+are available through test-mode capture (ADR-0014) — runner-only, bounded,
+redacted, ephemeral.
 
 `Document.Plan()` returns `Multi: true` with `Nodes`/`Data`/`Sources`/`Sinks`
 populated and `Main` nil. Linear and v2 documents leave those zero-valued and
@@ -201,8 +324,8 @@ fan-out/fan-in graphs run too. `source → tee → enrich → merge` — the
 enrichment shape, and the most common real integration — is the case that
 motivated it.
 
-The join between stages is `stream.Pipe`: a bounded Sink↔Source pair. A
-fan-out branch that runs straight to a sink keeps its real sink and its
+The join between stages is normally `stream.Pipe`: a bounded Sink↔Source pair.
+A fan-out branch that runs straight to a sink keeps its real sink and its
 zero-copy path; a branch that feeds a merge or another fan-out ends at a pipe
 instead, and the node downstream reads the other half. Each stage is a
 goroutine, because a merge cannot read until the branch upstream of it is
@@ -210,6 +333,23 @@ running — sequencing them would deadlock on the first full queue. Queue depth
 is flow control inside one task, never a gate between tasks (ADR-0005), and
 closing a pipe's reader releases a blocked writer so a failing stage cannot
 wedge the one feeding it.
+
+**One shape cannot use a pipe, and it is the enrichment shape** (`needsBuffering`
+in `dag.go`, TC-029). A keyed `join` drains its build input whole before it reads
+the probe side at all. If both inputs descend from the same fan-out, the branch
+feeding the side the join is not reading fills its bounded pipe, stops, and
+stops the shared upstream with it — so the join never finishes the input it IS
+reading. The branch therefore ends at a `stream.SpillBuffer`: a governed buffer
+that spills rather than make the writer wait, read back by the join.
+
+The test is narrow on purpose, and all three parts must hold: the branch ends at
+a `merge` in `join` mode, it is not that join's `build` input, and a sibling
+branch of the **same** fan-out feeds the same join. A join fed by two
+independent sources fails the third test
+and keeps its unbuffered pipe, because neither side can starve the other. Every
+buffered branch in one run shares a single `spill.Store` file (a segment is a
+list of extents, so concurrent buffers interleave); a run with no buffered
+branch never creates a file at all.
 
 **Per-branch idempotency keys (ADR-0029 §5).** A flow with more than one
 side-effecting sink has each sink's injected key derived as
@@ -340,9 +480,11 @@ report at any throughput rather than needing a log pipeline:
 - `run_ms` — the pipeline itself.
 - `total_ms` — submit to terminal state.
 
-Not built yet, and specified in ADR-0039: log levels and per-flow log capture,
-the `task_steps` table for cross-execution queries, OTel span export, and a
-trace id spanning gateway → hub → runner → connector.
+Log levels shipped separately under ADR-0046: `pkg/shiftlog` sets the runner's
+level from `SHIFT_RUNNER_LOG_LEVEL`, falling back to `SHIFT_LOG_LEVEL`.
+Still not built, and specified in ADR-0039: per-flow log capture, the
+`task_steps` table for cross-execution queries, OTel span export, and a trace id
+spanning gateway → hub → runner → connector.
 
 ## Task lifecycle and admission (ADR-0005 in practice)
 
@@ -362,10 +504,14 @@ the task watermark as budget and spill beyond it, so one task's heavy
 group-by can't starve its siblings.
 
 Each task runs under its own context derived from a service base context.
-`-task-timeout` (env `SHIFT_RUNNER_TASK_TIMEOUT`, default 0 = off — streaming
-workloads are legitimately long) bounds a single task; and on drain the base
-context is cancelled, so a hung connector's RPC stream is aborted and its
-admission reservation is freed rather than stranded for the process lifetime.
+`-task-timeout` (env `SHIFT_RUNNER_TASK_TIMEOUT`) bounds a single task, and
+**there is no off**: any value ≤ 0 takes `service.DefaultTaskTimeout`, which is
+**6 hours**. Streaming workloads are legitimately long, so the default is
+generous, but an unbounded task would hold its admission reservation for the
+life of the process and no later task could ever reclaim it. A job that
+genuinely runs past six hours needs a deliberately long duration set here, not a
+zero. On drain the base context is cancelled too, so a hung connector's RPC
+stream is aborted and its admission reservation is freed rather than stranded.
 Task goroutines also `recover`: a panicking plan fails that one task, never
 the shared process (defense in depth behind flow validation).
 
@@ -374,9 +520,11 @@ that operator's own work) visible in the API and dashboard. The result
 ring (`internal/task.Store`, last 500) is **not durable** — restart loses
 history by design; durable truth arrives with the hub.
 
-Draining: SIGTERM stops intake, waits for running tasks (30 s bound); if the
-bound elapses it cancels every task context to force-abort stragglers (with a
-short grace), then closes the connector pool.
+Draining: SIGTERM stops intake, gives the HTTP server 30 s to finish in-flight
+requests, then waits 25 s each for the lease loop and for running tasks
+(`svc.Close(25 * time.Second)`); if that bound elapses it cancels every task
+context to force-abort stragglers (with a short grace), then closes the
+connector pool.
 
 ## Connector pool (`internal/connpool`)
 
@@ -615,8 +763,13 @@ goroutines (ADR-0029) — so its mutex is load-bearing rather than a guard
 against a later reader, and it covers the shared scratch batch. The bound is
 per step, so a fan-out does not multiply the sample by the number of paths.
 
-Off by default; the lease path leaves it off (hub-driven test runs land with
-the studio, M5d). The dashboard shows samples inline in the task detail.
+Off by default, and the lease path still leaves it off. What the lease *does*
+carry is the ADR-0048 **test tier** — `leaseloop` reads `Test` off the leased
+task and passes it as `SubmitOpts.Test` (migration `0021_test_tier.sql`), the
+hub's statement rather than the runner's. That is the mock/`testInput`/`probe`
+switch below, not capture: a leased task never asks for a sample, so reading one
+back from the studio is still the deferred half. The dashboard shows samples
+inline in the task detail.
 Durable/encrypted payload storage + TTL + erasure + OTel/Splunk push is a
 deferred enterprise layer (ADR-0014 Consequences).
 
@@ -632,8 +785,15 @@ never reaches the hub (the whole point: the hub holds no payload).
 
 - **Async by default:** the body is buffered (bounded, 8 MiB), the flow is
   submitted, and the caller gets `202 + task_id` — poll `/api/tasks/{id}`
-  (and `.../capture`) for status/results. A per-execution sync toggle rides
-  the same machinery (later stage).
+  (and `.../capture`) for status/results. Sync rides the same machinery and is
+  chosen by the *document*, not by a per-request flag: a flow that terminates at
+  `@response` (`flowdoc.Document.TerminatesAtResponse`) keeps the exchange open,
+  which is what `POST /api/flows/run` and the gateway path below both switch on.
+- **Rate-limited:** `-rl-webhook-rps` (`SHIFT_RUNNER_RL_WEBHOOK_RPS`, default
+  **0 = off**, burst = 2×RPS) throttles hook ingress per `{hook, client IP}` via
+  `internal/ratelimit`. One bucket per pair, so a single noisy caller throttles
+  itself on that hook and leaves every other caller of it untouched. The limiter
+  is per process, not per fleet — this is overload protection, not a quota.
 - **Synchronous run (ADR-0024):** `POST /api/flows/run` runs a posted flow
   **inline** and returns its result in the **same** response — the
   request-reply call. `Service.RunSync` executes under normal admission (a
@@ -661,44 +821,73 @@ never reaches the hub (the whole point: the hub holds no payload).
 - **Hub load visibility:** direct executions (webhook and local
   `/api/flows/execute`) never enter the hub queue, so when attached to a hub
   the runner reports each finished one as **metadata** — flow, outcome,
-  record counts, timing, never payload — to `POST /api/v1/executions`. A
-  best-effort watcher (`reportWhenDone`) fires once the task is terminal.
-  Leased tasks keep reporting through the normal complete/fail path.
+  record counts, timing, never payload — to `POST /api/v1/executions`. The
+  report is a completion callback: `api.onDone` adapts the hub reporter to
+  `service.SubmitOpts.OnDone`, which the service calls once with the recorded
+  task the moment it is terminal, on its own goroutine so nothing on the
+  request path waits for the hub. The synchronous path uses `reportNow` for the
+  same reason — the reply must not wait on a control-plane round trip
+  (ADR-0035 §3). Leased tasks keep reporting through the normal complete/fail
+  path.
 
 ## Control-surface auth (M5d-2, ADR-0016)
 
-`internal/auth` guards the control surface once runners are public. **Opt-in:**
-with no users configured the surface is open (loopback dev, all existing
-callers keep working); `SHIFT_RUNNER_USERS="user:bcrypt-hash:role;…"` turns
-it on. Method today is **HTTP Basic** (bcrypt-hashed passwords) behind an
-`Authenticator` interface, so bearer/OIDC/mTLS drop in later.
+`internal/auth` guards the control surface once runners are public. **Opt-in,
+but not optional off-host:** with no users configured the surface is open and
+runnerd will then only bind **loopback** — `SHIFT_RUNNER_USERS="user:bcrypt-hash:role;…"`
+is what lets it bind anything else. Method today is **HTTP Basic**
+(bcrypt-hashed passwords) behind an `Authenticator` interface, so
+bearer/OIDC/mTLS drop in later.
 
 **Roles → permissions:** `admin` (read+execute+manage), `operator`
 (read+execute), `viewer` (read). A single middleware (`Guard.Wrap`) derives
 the permission per request — GET ⇒ read, PUT/DELETE ⇒ manage, other writes ⇒
-execute — authenticates once, and enforces. `/healthz` and `/hooks/*` are
-unguarded by user auth (the latter uses its per-hook token). Browsers get a
-native Basic prompt (`WWW-Authenticate`), so the dashboard just works. A
-non-loopback bind with no users logs a loud warning.
+execute — authenticates once, and enforces. Exactly three paths are exempt from
+user auth, and `permFor` in `internal/api/api.go` is the whole list: `/healthz`,
+`/metrics`, and `/hooks/*` (which carries its own per-hook token instead).
+Browsers get a native Basic prompt (`WWW-Authenticate`), so the dashboard just
+works.
+
+**A non-loopback bind with no users REFUSES to start** (`cmd/runnerd/listen.go`,
+TC-042). This surface executes caller-supplied flows, registers webhooks, starts
+benchmarks and serves ADR-0014 capture samples, so an open bind on a reachable
+address is remote code execution plus payload disclosure — a warning is
+something an operator reads after the incident. `loopbackListen` classifies the
+address properly rather than by string prefix: `127.0.0.0/8`, `::1` and the
+literal `localhost` pass; `0.0.0.0:8340`, `[::]:8340`, a bare `:8340`, any other
+name and any routable address do not, and anything it cannot classify fails
+closed. Names are not resolved — resolution is not a security boundary.
+
+Binding loopback does **not** turn off inbound traffic: runners are private in
+every deployment and reach OUT to `shift-gateway` for public requests
+(ADR-0038), which is why `deploy/k8s/30-runner.yaml` serves the DMZ from
+`-listen=127.0.0.1:8340`. The runner has exactly one listener, and it is this
+one.
 
 ## HTTP surface
 
 | Route | Purpose |
 |---|---|
-| `GET /` | embedded dashboard (poll-based, no external assets) |
-| `GET /healthz` | liveness |
-| `GET /api/status` | governor, totals, pool, latest capacity report, hub intake stats |
-| `POST /api/flows/execute` | submit a flow document → `{task_id}` (202) |
-| `GET /api/tasks[?limit=]`, `GET /api/tasks/{id}` | results + per-op stats |
-| `GET /api/tasks/{id}/capture` | per-step INPUT/OUTPUT samples (test mode; runner-only, redacted) |
-| `PUT/GET/DELETE /api/webhooks[/{name}]` | register/list/remove direct-execution hooks (runner-local, this stage) |
-| `POST /hooks/{name}` | trigger a hook: request body → flow `@webhook` source; 202 + task_id (per-hook token) |
-| `POST /api/benchmark`, `GET /api/benchmark` | run/read capacity reports |
-| `POST /api/benchmark/tiers`, `GET /api/benchmark/tiers` | run/read tiered workload reports (M5e) |
+| Route | Purpose | User auth |
+|---|---|---|
+| `GET /` | embedded dashboard (poll-based, no external assets) | read |
+| `GET /healthz` | liveness | **none** |
+| `GET /metrics` | Prometheus scrape (`internal/telemetry`, M6a, ADR-0020); only mounted when a metrics handler is wired | **none** |
+| `GET /api/status` | governor, totals, pool, latest capacity report, hub intake stats | read |
+| `POST /api/flows/execute` | submit a flow document → `{task_id}` (202) | execute |
+| `POST /api/flows/run` | run a posted flow **inline** and return its output in the same response (ADR-0024) | execute |
+| `GET /api/tasks[?limit=]`, `GET /api/tasks/{id}` | results + per-op stats | read |
+| `GET /api/tasks/{id}/capture` | bounded sample of the records **leaving** each step (test mode; runner-only, redacted) | read |
+| `PUT/GET/DELETE /api/webhooks[/{name}]` | register/list/remove direct-execution hooks (runner-local; hub-attached runners sync instead) | manage / read |
+| `POST /hooks/{name}` | trigger a hook: request body → flow `@webhook` source; 202 + task_id | **none** — per-hook token, rate-limited per `{hook, IP}` |
+| `POST /api/benchmark`, `GET /api/benchmark` | run/read capacity reports | execute / read |
+| `POST /api/benchmark/tiers`, `GET /api/benchmark/tiers` | run/read tiered workload reports (M5e) | execute / read |
 
-**Security posture:** binds `127.0.0.1` by default and is unauthenticated
-— hub-issued identity (M4) must land before any non-local bind ships.
-Config: flags or `SHIFT_*` env vars (see `runnerd -h`).
+**Security posture:** binds `127.0.0.1` by default, and off loopback
+authentication is **mandatory** — `cmd/runnerd/listen.go` refuses to start on a
+non-loopback address with no users configured (TC-042). See "Control-surface
+auth" above for the model and for the three exempt paths. Config: flags or
+`SHIFT_*` env vars (see `runnerd -h`).
 
 ## Hub intake (M3b)
 
@@ -728,10 +917,16 @@ switches the runner to a client certificate:
 - The hub assigns the subject, ignoring whatever the CSR asked for — a runner
   that could name itself could name another runner.
 - **Renewal is the runner's own job**, unlike the gateway (ADR-0041 §4, where
-  the hub must push): `RenewLoop` renews at half the *remaining* lifetime with
-  a one-minute floor, using a **fresh key every time**, authenticating with the
-  current certificate — no operator token, or a fleet needs a human in the loop
-  every day. On repeated failure the runner **keeps working and keeps
+  the hub must push): `RenewLoop` waits half the *remaining* lifetime, using a
+  **fresh key every time**, authenticating with the current certificate — no
+  operator token, or a fleet needs a human in the loop every day. Deriving the
+  interval from what is left rather than from the original lifetime means a
+  runner that slept, or failed a few attempts, converges on trying more often as
+  the cliff approaches. The floor under that interval is **a tenth of the
+  certificate's lifetime, clamped to `[1s, 1m]`** (`retryFloor`), because a
+  fixed floor is wrong at both ends: a minute is a pointless wait on a
+  ten-minute certificate, a second is a busy-loop against a month-long one. On
+  repeated failure the runner **keeps working and keeps
   retrying**, more often as expiry approaches, and logs at ERROR inside the
   last hour: a renewal outage must not become a work stoppage before the
   certificates have actually expired.
@@ -763,11 +958,32 @@ traffic. It is not reachable; it is a client.
 
 ```
 poll (park) → gateway hands over a request → look up the flow by NAME
-            → RunSync with the body as @webhook, output to @response
-            → POST it back to /api/v1/gw/deliver/{id}
+            → verify the body against the flow's input schema
+            → async (the default):  mint a task id, record the accept at the
+                                    hub, submit, deliver 202 + a status URL
+            → sync (@response only): RunSync with the body as @webhook,
+                                    deliver the NDJSON output
+            → POST the answer back to /api/v1/gw/deliver/{id}
 ```
 
-Four properties worth stating because each is load-bearing:
+**Async is the default (ADR-0042 §1)**, and the document decides, not the
+request: `if !doc.TerminatesAtResponse()` takes the accept path. A flow that
+ends at `@response` has something to say to the caller and keeps the exchange
+open; anything else is acknowledged immediately and runs with the caller
+already gone, which collapses the exchange lifetime from "flow duration" to
+"validate and accept". The gateway does not know which mode it is serving and
+must not — it hands over work and streams back whatever comes, so neither mode
+costs it a code path. A flow whose `ack` is `none` (ADR-0042 §3d) skips the id
+and the hub round trip entirely: quoting a task id nobody can look up would be
+worse than quoting none. `docs/dev/09-gateway.md` has the gateway half.
+
+Verification runs **before** anything else (ADR-0042 §4). A malformed payload is
+the one failure the caller can fix, and the accept is the last moment they still
+hold the data: a body that is not JSON gets 400 naming a column (a position,
+never content), one that misses the flow's input schema gets 400 plus the
+violations, and one too large to verify gets 413.
+
+Four more properties worth stating because each is load-bearing:
 
 - **The gateway sends a flow NAME, never a document.** A DMZ component that
   could hand a runner arbitrary code to execute would be a remote-execution
@@ -802,5 +1018,11 @@ tested behaviour, not a new failure mode.
 
 - Step-level error routing (`onFailure` handlers) landed in M5a (ADR-0013);
   task cancellation API and per-flow retry policy remain future work.
-- Webhook/custom-API triggers on the runner → M5.
-- Dashboard auth → M4b hub-issued identity (until then: loopback bind only).
+- Per-flow log capture, the `task_steps` table, OTel span export and an
+  end-to-end trace id (ADR-0039) — the rest of that section shipped.
+- Reading an ADR-0014 capture back from the studio. The lease carries the test
+  tier but never asks for a sample.
+
+Two entries that used to live here are built and documented above: webhook and
+custom-API triggers (`POST /hooks/{name}`, `internal/webhook`) and
+control-surface auth (`internal/auth`, mandatory off loopback).

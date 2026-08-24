@@ -46,6 +46,7 @@ func Register(ctx context.Context, baseURL, token, name string) (runnerID string
 }
 
 func registerWith(ctx context.Context, hc *http.Client, baseURL, token, name string) (runnerID string, c *Client, err error) {
+	//nolint:errchkjson // a map[string]string has no unmarshalable value: this error cannot occur
 	body, _ := json.Marshal(map[string]string{"token": token, "name": name})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		strings.TrimRight(baseURL, "/")+"/api/v1/runners/register", bytes.NewReader(body))
@@ -73,6 +74,32 @@ func registerWith(ctx context.Context, hc *http.Client, baseURL, token, name str
 	return out.RunnerID, New(baseURL, out.Secret), nil
 }
 
+// TaskGrant is the task-scoped secret capability the hub issues alongside a
+// lease (ADR-0055). It authorizes exactly the secrets and connections
+// reachable from that task's document, for that runner, while that lease is
+// live, ONCE.
+//
+// The token is plaintext and exists only in memory, for the life of one
+// attempt. Never log it, never write it to disk, and never put it in an error
+// — it is a credential, held to the same rule as the values it unlocks.
+type TaskGrant struct {
+	ID    string `json:"id"`
+	Token string `json:"token"`
+}
+
+// taskGrantHeader carries `<id>.<token>` on every resolve request.
+const taskGrantHeader = "X-Shift-Task-Grant"
+
+// header renders the grant for transport. A zero grant renders empty, which
+// the hub refuses with 403 — the correct answer for a path that reached a
+// resolve call without a capability.
+func (g TaskGrant) header() string {
+	if g.ID == "" || g.Token == "" {
+		return ""
+	}
+	return g.ID + "." + g.Token
+}
+
 // LeasedTask is one claimed queue entry.
 type LeasedTask struct {
 	ID             string          `json:"id"`
@@ -96,6 +123,12 @@ type LeasedTask struct {
 	Checkpoint          []byte `json:"checkpoint,omitempty"`
 	CheckpointConnector string `json:"checkpoint_connector,omitempty"`
 	CheckpointVersion   string `json:"checkpoint_version,omitempty"`
+
+	// Grant is the capability issued with this lease (ADR-0055). `json:"-"`
+	// because it arrives as a sibling of the task in the lease response, not
+	// inside it: the hub must never serialise a live token into a durable task
+	// record, and mirroring that shape here keeps the two ends honest.
+	Grant TaskGrant `json:"-"`
 }
 
 // Lease long-polls for work. Returns (nil, nil) when the queue stayed
@@ -114,10 +147,12 @@ func (c *Client) Lease(ctx context.Context, wait time.Duration) (*LeasedTask, ti
 		var out struct {
 			Task            LeasedTask `json:"task"`
 			LeaseTTLSeconds int        `json:"lease_ttl_seconds"`
+			Grant           TaskGrant  `json:"grant"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 			return nil, 0, err
 		}
+		out.Task.Grant = out.Grant
 		return &out.Task, time.Duration(out.LeaseTTLSeconds) * time.Second, nil
 	default:
 		return nil, 0, fmt.Errorf("hubclient: lease: %s", readErr(resp))
@@ -183,6 +218,39 @@ type Result struct {
 
 	// Phases is the fixed-width "where did the time go" record (ADR-0020).
 	Phases Phases `json:"phases,omitempty"`
+
+	// Verified is one account per @verify node: how many records passed, how
+	// many were rejected, and under which (field path, rule) pairs
+	// (ADR-0053 §6). Like Stopped above it rides in the opaque result JSON,
+	// so it needs no hub schema change.
+	//
+	// It is safe to send BECAUSE it carries no values. A path and a JSON
+	// Schema keyword are metadata; the record that failed is payload, and the
+	// hub holds none (ADR-0016). An author who needs the values has test-mode
+	// capture, which is runner-only (ADR-0014).
+	Verified []VerifyReport `json:"verified,omitempty"`
+}
+
+// VerifyReport, VerifyReasonCount and VerifyReason mirror the runner's task
+// types in API form. Field layout must stay identical so the lease loop can
+// convert directly.
+type VerifyReport struct {
+	Step     string              `json:"step"`
+	In       int64               `json:"in"`
+	Passed   int64               `json:"passed"`
+	Rejected int64               `json:"rejected"`
+	Reasons  []VerifyReasonCount `json:"reasons,omitempty"`
+	Overflow int64               `json:"overflow,omitempty"`
+}
+
+type VerifyReasonCount struct {
+	VerifyReason
+	Count int64 `json:"count"`
+}
+
+type VerifyReason struct {
+	Path string `json:"path"`
+	Rule string `json:"rule"`
 }
 
 // Phases mirrors task.Phases in API form.
@@ -265,6 +333,7 @@ func (c *Client) ReportExecution(ctx context.Context, rep ExecutionReport) error
 
 // Fail reports a failed attempt; the hub decides requeue vs terminal.
 func (c *Client) Fail(ctx context.Context, taskID, msg string) error {
+	//nolint:errchkjson // a map[string]string has no unmarshalable value: this error cannot occur
 	raw, _ := json.Marshal(map[string]string{"error": msg})
 	resp, err := c.do(ctx, http.MethodPost, "/api/v1/tasks/"+taskID+"/fail", string(raw))
 	if err != nil {
@@ -371,12 +440,17 @@ func (c *Client) PublisherKeys(ctx context.Context) ([][]byte, error) {
 // ResolveSecrets decrypts the named secrets hub-side and returns their
 // values. Callers must never log the returned map or wrap its contents
 // into errors — names only.
-func (c *Client) ResolveSecrets(ctx context.Context, names []string) (map[string]string, error) {
+//
+// The grant is an explicit argument (ADR-0055), not a field on the client and
+// not context state: a resolve call belongs to one attempt, and a path that
+// forgets which attempt it is resolving for must fail to compile rather than
+// send the last one's credential.
+func (c *Client) ResolveSecrets(ctx context.Context, grant TaskGrant, names []string) (map[string]string, error) {
 	raw, err := json.Marshal(map[string][]string{"names": names})
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.do(ctx, http.MethodPost, "/api/v1/secrets/resolve", string(raw))
+	resp, err := c.doWithGrant(ctx, http.MethodPost, "/api/v1/secrets/resolve", string(raw), grant)
 	if err != nil {
 		return nil, err
 	}
@@ -409,14 +483,17 @@ type Connection struct {
 //
 // Callers must never log the returned secret map or wrap its contents into
 // errors — names only.
-func (c *Client) ResolveTaskConfig(ctx context.Context, connections, secrets []string) (map[string]Connection, map[string]string, error) {
+//
+// The grant (ADR-0055) is explicit and required: the hub answers 403 without
+// one, and 403 for one that does not cover every name asked for.
+func (c *Client) ResolveTaskConfig(ctx context.Context, grant TaskGrant, connections, secrets []string) (map[string]Connection, map[string]string, error) {
 	raw, err := json.Marshal(map[string][]string{
 		"connections": connections, "secrets": secrets,
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-	resp, err := c.do(ctx, http.MethodPost, "/api/v1/task-config/resolve", string(raw))
+	resp, err := c.doWithGrant(ctx, http.MethodPost, "/api/v1/task-config/resolve", string(raw), grant)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -432,6 +509,85 @@ func (c *Client) ResolveTaskConfig(ctx context.Context, connections, secrets []s
 		return nil, nil, fmt.Errorf("hubclient: resolve task config: %w", err)
 	}
 	return out.Connections, out.Secrets, nil
+}
+
+// ExecutionIntent is the hub's authorization for ONE non-queue execution
+// (ADR-0055 §3): this runner, this flow, this published version, once.
+type ExecutionIntent struct {
+	ID          string `json:"id"`
+	FlowName    string `json:"flow"`
+	FlowVersion int    `json:"version"`
+	Assignment  string `json:"assignment"`
+}
+
+// OpenExecutionIntent declares a non-queue execution to the hub and asks it to
+// authorize it — a webhook, a gateway request, a direct POST, or a synchronous
+// run (ADR-0016).
+//
+// The runner cannot authorize itself. It says which flow it is about to run
+// and under which invocation id; the hub answers from what IT knows — whether
+// a published version exists, and whether this hub currently exposes that flow
+// to this runner as an enabled webhook or a matching gateway route. A flow
+// this runner was never given is refused here, before any capability exists.
+//
+// The id is the runner's because it is the same id quoted to the caller on the
+// accept path (ADR-0042 §3a): an intent is traceable to a request someone
+// actually made, and declaring the same invocation twice is refused rather
+// than authorized twice.
+func (c *Client) OpenExecutionIntent(ctx context.Context, id, flowName string) (ExecutionIntent, error) {
+	raw, err := json.Marshal(map[string]any{"id": id, "flow_name": flowName})
+	if err != nil {
+		return ExecutionIntent{}, err
+	}
+	resp, err := c.do(ctx, http.MethodPost, "/api/v1/executions/intent", string(raw))
+	if err != nil {
+		return ExecutionIntent{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusCreated {
+		return ExecutionIntent{}, fmt.Errorf("hubclient: execution intent for flow %q: %s", flowName, readErr(resp))
+	}
+	var in ExecutionIntent
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&in); err != nil {
+		return ExecutionIntent{}, fmt.Errorf("hubclient: execution intent for flow %q: %w", flowName, err)
+	}
+	if in.ID == "" {
+		return ExecutionIntent{}, fmt.Errorf("hubclient: execution intent for flow %q: hub returned an empty intent", flowName)
+	}
+	return in, nil
+}
+
+// RequestTaskGrant spends an execution intent and returns the capability that
+// resolves that execution's secrets (ADR-0055 §3).
+//
+// It takes an INTENT, not a flow name. The flow, and the exact published
+// version the grant is computed from, are the hub's decision recorded in the
+// intent — a runner that could name its own flow here could mint authority for
+// any flow in the tenant, including ones it was never given and drafts nobody
+// published, which is precisely the hole this closed.
+func (c *Client) RequestTaskGrant(ctx context.Context, intent ExecutionIntent, connections, secrets []string) (TaskGrant, error) {
+	raw, err := json.Marshal(map[string]any{
+		"execution_id": intent.ID, "secret_names": secrets, "connection_names": connections,
+	})
+	if err != nil {
+		return TaskGrant{}, err
+	}
+	resp, err := c.do(ctx, http.MethodPost, "/api/v1/task-grants", string(raw))
+	if err != nil {
+		return TaskGrant{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusCreated {
+		return TaskGrant{}, fmt.Errorf("hubclient: task grant for flow %q: %s", intent.FlowName, readErr(resp))
+	}
+	var g TaskGrant
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&g); err != nil {
+		return TaskGrant{}, fmt.Errorf("hubclient: task grant for flow %q: %w", intent.FlowName, err)
+	}
+	if g.ID == "" || g.Token == "" {
+		return TaskGrant{}, fmt.Errorf("hubclient: task grant for flow %q: hub returned an empty grant", intent.FlowName)
+	}
+	return g, nil
 }
 
 // WebhookConfig is a hub-authored hook the runner should serve: the name,
@@ -493,6 +649,14 @@ func (c *Client) SyncGateways(ctx context.Context) ([]Gateway, error) {
 }
 
 func (c *Client) do(ctx context.Context, method, path, body string) (*http.Response, error) {
+	return c.doWithGrant(ctx, method, path, body, TaskGrant{})
+}
+
+// doWithGrant is do plus the ADR-0055 capability header. Separate from do
+// rather than a variadic parameter on it: a variadic would let a resolve call
+// compile with no grant, which is precisely the mistake this exists to make
+// impossible.
+func (c *Client) doWithGrant(ctx context.Context, method, path, body string, grant TaskGrant) (*http.Response, error) {
 	var rd io.Reader
 	if body != "" {
 		rd = strings.NewReader(body)
@@ -510,6 +674,9 @@ func (c *Client) do(ctx context.Context, method, path, body string) (*http.Respo
 	}
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if h := grant.header(); h != "" {
+		req.Header.Set(taskGrantHeader, h)
 	}
 	return c.hc.Do(req)
 }

@@ -48,6 +48,8 @@ func (v Value) Decimal() (coef int64, scale int8) {
 // IsNumeric reports whether the value carries a number: an exact one
 // (KindInt, KindDecimal) or an inexact one (KindFloat).
 func (v Value) IsNumeric() bool {
+	//exhaustive:ignore
+	// A predicate: the arms are the numeric kinds, the default is "not a number".
 	switch v.kind {
 	case KindInt, KindFloat, KindDecimal:
 		return true
@@ -121,6 +123,9 @@ func (v Value) DecimalText() string {
 // coefficient wider than int64 or a scale wider than int8.
 var ErrDecimalRange = errors.New("decimal out of range")
 
+// ErrNotDecimal and the rest of the parse vocabulary live in parseerr.go,
+// which records why none of them quote the text they rejected.
+
 // ParseDecimal parses exact decimal text into a Value, preserving the written
 // scale (so "10.10" has scale 2, not 1). It accepts an optional sign, digits
 // with an optional fractional part, and an optional decimal exponent, which
@@ -145,7 +150,7 @@ scan:
 			// Overflow check before the multiply, so a long input is rejected
 			// rather than wrapping into a plausible wrong answer.
 			if mag > (math.MaxUint64-9)/10 {
-				return Value{}, fmt.Errorf("%w: %q has too many digits", ErrDecimalRange, s)
+				return Value{}, fmt.Errorf("%w: too many digits", ErrDecimalRange)
 			}
 			mag = mag*10 + uint64(c-'0')
 			digits++
@@ -154,29 +159,29 @@ scan:
 			}
 		case c == '.':
 			if seenPoint {
-				return Value{}, fmt.Errorf("not a decimal: %q", s)
+				return Value{}, ErrNotDecimal
 			}
 			seenPoint = true
 		case c == 'e' || c == 'E':
 			exp, err := strconv.Atoi(string(s[i+1:]))
 			if err != nil {
-				return Value{}, fmt.Errorf("not a decimal: %q", s)
+				return Value{}, ErrNotDecimal
 			}
 			frac -= exp
 			break scan
 		default:
-			return Value{}, fmt.Errorf("not a decimal: %q", s)
+			return Value{}, ErrNotDecimal
 		}
 	}
 	if digits == 0 {
-		return Value{}, fmt.Errorf("not a decimal: %q", s)
+		return Value{}, ErrNotDecimal
 	}
 	if frac < math.MinInt8 || frac > math.MaxInt8 {
-		return Value{}, fmt.Errorf("%w: %q needs scale %d", ErrDecimalRange, s, frac)
+		return Value{}, fmt.Errorf("%w: needs scale %d", ErrDecimalRange, frac)
 	}
 	coef, err := signedCoefficient(mag, neg)
 	if err != nil {
-		return Value{}, fmt.Errorf("%w: %q", err, s)
+		return Value{}, err
 	}
 	return Decimal(coef, int8(frac)), nil //nolint:gosec // range-checked above
 }

@@ -326,11 +326,11 @@ func TestCompletionFinalisesTheStatusRow(t *testing.T) {
 
 // --- helpers ---------------------------------------------------------------
 
-var errFake = errStr("the hub said no")
+var errFake = constError("the hub said no")
 
-type errStr string
+type constError string
 
-func (e errStr) Error() string { return string(e) }
+func (e constError) Error() string { return string(e) }
 
 func statusLoop(t *testing.T, doc string, fs *fakeStatus) *Loop {
 	t.Helper()

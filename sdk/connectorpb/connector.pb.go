@@ -192,9 +192,24 @@ type DescribeResponse struct {
 	Actions []*ActionSchema        `protobuf:"bytes,3,rep,name=actions,proto3" json:"actions,omitempty"`
 	// Optional marketplace discovery metadata (M6e). Absent leaves the
 	// descriptor byte-identical to a metadata-free one (ADR-0018 parity).
-	Meta          *ConnectorMeta `protobuf:"bytes,4,opt,name=meta,proto3" json:"meta,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Meta *ConnectorMeta `protobuf:"bytes,4,opt,name=meta,proto3" json:"meta,omitempty"`
+	// Optional connection-level config schema (ADR-0034): the fields a reusable
+	// Connection supplies, as opposed to the per-action fields above.
+	//
+	// Added 2026-08-23. Its absence was a real defect, not an omission of
+	// convenience: `sdk.BuildDescriptor` fills Descriptor.ConnectionSchema, the
+	// `describe` CLI path serialises the struct whole and keeps it, and this RPC
+	// path rebuilt the descriptor field by field and silently dropped it. Those
+	// bytes are what gets SIGNED (ADR-0018 v2 digest), so a connector with a
+	// connection schema would produce two different, individually valid
+	// signatures over two different descriptions of the same binary, and nothing
+	// downstream could tell. Latent only because no shipped connector sets it.
+	//
+	// Absent bytes leave the canonical descriptor byte-identical, so adding this
+	// does not invalidate any existing signature.
+	ConnectionSchema []byte `protobuf:"bytes,5,opt,name=connection_schema,json=connectionSchema,proto3" json:"connection_schema,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *DescribeResponse) Reset() {
@@ -251,6 +266,13 @@ func (x *DescribeResponse) GetActions() []*ActionSchema {
 func (x *DescribeResponse) GetMeta() *ConnectorMeta {
 	if x != nil {
 		return x.Meta
+	}
+	return nil
+}
+
+func (x *DescribeResponse) GetConnectionSchema() []byte {
+	if x != nil {
+		return x.ConnectionSchema
 	}
 	return nil
 }
@@ -885,12 +907,13 @@ const file_proto_connector_v1_connector_proto_rawDesc = "" +
 	"\aversion\x18\x03 \x01(\tR\aversion\x12%\n" +
 	"\x0esource_actions\x18\x04 \x03(\tR\rsourceActions\x12!\n" +
 	"\fsink_actions\x18\x05 \x03(\tR\vsinkActions\"\x11\n" +
-	"\x0fDescribeRequest\"\xb3\x01\n" +
+	"\x0fDescribeRequest\"\xe0\x01\n" +
 	"\x10DescribeResponse\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12:\n" +
 	"\aactions\x18\x03 \x03(\v2 .shift.connector.v1.ActionSchemaR\aactions\x125\n" +
-	"\x04meta\x18\x04 \x01(\v2!.shift.connector.v1.ConnectorMetaR\x04meta\"\x90\x01\n" +
+	"\x04meta\x18\x04 \x01(\v2!.shift.connector.v1.ConnectorMetaR\x04meta\x12+\n" +
+	"\x11connection_schema\x18\x05 \x01(\fR\x10connectionSchema\"\x90\x01\n" +
 	"\rConnectorMeta\x12 \n" +
 	"\vdescription\x18\x01 \x01(\tR\vdescription\x12\x1a\n" +
 	"\bcategory\x18\x02 \x01(\tR\bcategory\x12\x12\n" +

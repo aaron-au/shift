@@ -10,10 +10,20 @@ permissions:
 
 # Actions are pinned to full commit SHAs (supply-chain hygiene, ADR-0006
 # spirit): a moved tag cannot change what runs here. Bump = new SHA + comment.
+# scripts/check-action-pins.sh enforces that in `make check`.
+#
+# Gate tools are pinned to a version for the same reason. `@latest` in this job
+# means an upstream release lands, unreviewed, in the privileged gate that
+# decides whether every other change is safe — the tool that guards the supply
+# chain cannot itself be fetched from a moving target. Bumping is a one-line
+# diff here; docs/dev/08-release-ops.md records the table.
 env:
   GOLANGCI_LINT_VERSION: v2.12.2
   GITLEAKS_VERSION: v8.30.1
   ACTIONLINT_VERSION: v1.7.7
+  GOVULNCHECK_VERSION: v1.7.0
+  # golang.org/x/perf carries no semver tags; a pseudo-version is the pin.
+  BENCHSTAT_VERSION: v0.0.0-20260819171926-ebcb4798430d
 
 jobs:
   check:
@@ -48,10 +58,12 @@ jobs:
 
       - name: Install gate tools (pinned)
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
           go install "github.com/zricethezav/gitleaks/v8@${GITLEAKS_VERSION}"
           go install "github.com/rhysd/actionlint/cmd/actionlint@${ACTIONLINT_VERSION}"
-          curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh \
+          # Fetch the installer from the pinned tag, not HEAD: piping a moving
+          # script into sh is the same unreviewed-code problem as `@master`.
+          curl -sSfL "https://raw.githubusercontent.com/golangci/golangci-lint/${GOLANGCI_LINT_VERSION}/install.sh" \
             | sh -s -- -b "$(go env GOPATH)/bin" "${GOLANGCI_LINT_VERSION}"
 
       # make check runs `cover` as its (race-enabled) test pass, so this both
@@ -164,7 +176,7 @@ jobs:
       - name: benchstat engine (base vs PR)
         if: github.event_name == 'pull_request'
         run: |
-          go install golang.org/x/perf/cmd/benchstat@latest
+          go install "golang.org/x/perf/cmd/benchstat@${BENCHSTAT_VERSION}"
           (cd engine && go test -bench=. -benchmem -run='^$' -count=6 ./... | tee "$RUNNER_TEMP/new.txt")
           git worktree add "$RUNNER_TEMP/base" ${{ github.event.pull_request.base.sha }}
           (cd "$RUNNER_TEMP/base/engine" && go test -bench=. -benchmem -run='^$' -count=6 ./... | tee "$RUNNER_TEMP/old.txt")

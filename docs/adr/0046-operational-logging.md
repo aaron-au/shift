@@ -2,8 +2,18 @@
 
 Date: 2026-08-06
 
-Status: **Accepted, building.** Fills a gap rather than superseding anything:
-logging has never had a decision, and it shows.
+Status: **BUILT (2026-08-06, `0d163cf`).** `pkg/shiftlog` is the contract, and
+`hubd` and `runnerd` call `shiftlog.Setup` at startup. The gateway duplicates
+the setup so its `go.mod` stays dependency-free, and
+`pkg/shiftlog/conformance_test.go` holds it to the same schema — it also fails
+if a `require` line ever appears in `gateway/go.mod`. `vocabulary_test.go`
+parses every non-test file in all three modules and rejects a log call with no
+`event`, a near-miss key spelling, a key naming a credential or payload, and
+anything writing to stdout outside the logger. `metrics_conformance_test.go`
+does the same for metric names and label cardinality. Fills a gap rather than
+superseding anything: logging had never had a decision, and it showed.
+
+Originally: **Accepted, building.**
 
 ## Context
 

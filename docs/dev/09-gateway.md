@@ -59,8 +59,8 @@ holds work is a gateway with durable state, and durable state in the DMZ is
 what this component exists to avoid.
 
 **Status reads live under the developer's own route.** `GET /orders/_status/{id}`
-resolves to the `/orders` route and inherits its ENTIRE policy — token,
-allowlist, rate limit, principal. Authorisation is therefore structural: a
+resolves to the `/orders` route and inherits its ENTIRE policy: token,
+allowlist, required headers, principal. Authorisation is therefore structural: a
 caller with access to `/orders` has no path on which to try a `/payroll` id.
 It is GET-only regardless of the route's own method, and config validation
 refuses any route that would shadow another's `_status` segment. An anonymous
@@ -77,7 +77,7 @@ collapses from "flow duration" to "validate and accept" without the gateway
 gaining a single code path.
 
 That matters for capacity: the `legacy-200ms` row in `docs/bench-gateway.md`
-(239 req/s, because each request held an exchange for 200 ms) is bounded by the
+(232 req/s, because each request held an exchange for 200 ms) is bounded by the
 backend only while the flow is synchronous.
 
 **Requests are verified before they are accepted (ADR-0042 §4).** A flow may
@@ -101,15 +101,24 @@ Three behaviours that are correctness, not polish:
 
 ## Configuration is the hub's, entirely (`internal/config`)
 
-Routes, allowlists, rate limits, TLS mode and certificate material all arrive
-**pushed from the hub** and live only in memory. Configuration is swapped
-atomically, so a request sees the whole old policy or the whole new one — never
+A pushed `Config` carries four things and nothing else: a version, the routes,
+the runner roster its selectors resolve against, and the CIDRs whose
+`X-Forwarded-*` headers are believed. Each route carries its own policy —
+flow, method, selector, bearer-token digest, principal, source CIDRs, required
+headers, body cap. All of it lives only in memory. Configuration is swapped
+atomically, so a request sees the whole old policy or the whole new one, never
 a half-applied mix.
 
+Certificate material does NOT ride in the push. It arrives once at adoption and
+again at renewal, over `/identity`, which is a separate exchange for a separate
+lifetime: a certificate expires on its own clock and a route changes when a
+developer changes it. There is no rate-limit field anywhere in the model,
+because rate limiting is not built (see below).
+
 What may sit in a local file is **facts about this host**: listen addresses,
-identity bundle path, log level. The moment a route or an allowlist lands
-locally there are two sources of truth, and the failure mode is serving stale
-policy instead of a clean 503.
+the `-state` directory holding the identity, log level. The moment a route or
+an allowlist lands locally there are two sources of truth, and the failure mode
+is serving stale policy instead of a clean 503.
 
 An unconfigured gateway serves 503 and says so on health. That is the **correct
 starting state**, not a fault — and the diagnostic that matters lives on the
@@ -152,9 +161,14 @@ data plane down with it: a **failed** discovery pass keeps the current set (an
 unreachable hub says nothing about which gateways exist), and an address given
 locally with `-gateways` is added to the hub's list and never withdrawn by it.
 
-The cost is small: 100 runners across 5 gateways is 100 parked connections per
-gateway (~8 KB of goroutine stack each) and roughly 3 poll requests/sec per
-gateway at a 30-second window.
+Size a deployment from the per-gateway poll count, which is
+runners × `-gateway-polls`. **That flag (`SHIFT_GATEWAY_POLLS`) defaults to
+16**, so 100 runners across 5 gateways is **1,600 parked connections per
+gateway** (~8 KB of goroutine stack each, so ~13 MB) and **~53 poll
+requests/sec per gateway** at a 30-second window. An idle poll costs a
+goroutine stack and a socket and nothing else, which is why the default is
+generous: the flag bounds how many inbound requests one gateway can have in
+flight against one runner, and the resource governor remains the real ceiling.
 
 **Runners must address each gateway individually, never a load-balancer VIP.**
 A multi-gateway deployment will have an LB in front for *inbound* traffic, but
@@ -162,9 +176,15 @@ a poll parked on gateway 3 is only usable by gateway 3 — connecting through th
 VIP would strand most of the fleet behind whichever backend the balancer picked.
 
 A runner parked on several gateways can be handed several tasks at once, since
-capacity is checked when it decides to poll rather than when work lands. It
-drops its remaining polls on accepting, and anything still in flight waits on
-the existing ADR-0005 admission — the same path hub-leased tasks take.
+capacity is checked when it decides to poll rather than when work lands. Every
+poll is an independent goroutine and accepting work cancels none of its
+siblings: the one that got work stops polling while it serves and re-parks
+afterwards, and the rest keep polling. What holds the line is the governor
+check each one runs *before* it parks again. A full runner stops re-parking,
+retrying every 250ms until there is headroom, so the excess becomes a clean 503
+another runner can answer instead of a request queued behind admission here.
+Work that is already accepted goes through `Service`, so it waits on the
+existing ADR-0005 admission, the same path hub-leased tasks take.
 
 ## Identity: strip, then stamp
 
@@ -221,33 +241,88 @@ cost more to maintain than the scan saves.
 | Listener | Faces | Carries |
 |---|---|---|
 | `-public` (`:8443`) | the internet | caller requests |
-| `-control` (`127.0.0.1:8444`) | the internal network only | runner poll/deliver, hub config push |
+| `-control` (`127.0.0.1:8444`) | the internal network only | runner poll/deliver, hub adoption and config push |
 
 **The control listener is the runner-impersonation surface.** A caller who
 reaches `/poll` can park a fake runner: it is handed real inbound payloads, and
 it can deliver forged responses to real callers. Interception and response
 forgery, from one open port.
 
-Two things guard it today:
+**Mutual TLS guards it, and it is built** (ADR-0038 §6a, ADR-0049). Three
+parts:
 
-1. **A shared secret** (`SHIFT_GATEWAY_CONTROL_TOKEN`, env not flag — a flag
-   would put it in every process listing). Stored as SHA-256 only, compared in
-   constant time, sent by the runner as `SHIFT_GATEWAY_TOKEN`.
-2. **A fail-closed start-up rule.** gatewayd REFUSES TO START when the control
-   listener is non-loopback and no secret is set. Refused rather than warned:
-   a warning is something a deployment scrolls past, and the failure mode here
-   is silent payload interception.
+1. **The runner proves itself to the gateway.** Its client certificate is what
+   `WithLabels` resolves the roster by, so placement is keyed to an identity
+   the peer proved rather than to a name its poll claimed. The roster is wired
+   only on the mTLS path, because without a certificate there is no identity to
+   key it by.
+2. **The gateway proves itself to the runner.** The runner pins each gateway's
+   hub-assigned id, taken from the same discovery answer that gave it the
+   address, and checks the leaf certificate's common name against it on top of
+   a chain check to the control-plane roots. That check hangs off
+   `VerifyConnection`, not `VerifyPeerCertificate`, because the latter is
+   skipped on a resumed session and a peer holding a session ticket would walk
+   straight past the pin. An address the operator gave locally with `-gateways`
+   was never named by the hub, so it falls back to standard DNS-and-SAN
+   verification, a different assertion rather than a weaker one. What neither
+   path allows is accepting a peer on chain validity alone: every runner in the
+   fleet holds a certificate from that same CA, so chain-only would let one
+   compromised runner stand up a listener and be handed inbound payload to
+   answer.
+3. **A fail-closed start-up rule.** gatewayd REFUSES TO START when the control
+   listener is non-loopback and it holds no mTLS identity, from either `-state`
+   adoption or the deprecated `-identity` bundle. Refused rather than warned: a
+   warning is something a deployment scrolls past, and the failure mode here is
+   silent payload interception.
 
-Both are **interim**. ADR-0038 §6a specifies mutual TLS with a per-gateway
-identity bundle, which also authenticates the gateway TO the runner — this
-direction only proves a runner is entitled to receive work, not that the work
-it receives is genuine.
+**`SHIFT_GATEWAY_CONTROL_TOKEN` is no longer accepted off-host.** The start-up
+gate names it when it is set, and says so. A shared secret cannot say WHICH
+runner is calling, so nothing can be attributed or revoked per runner, and it
+tells a polling runner nothing about whether the gateway answering is real. It
+survives only as a loopback affordance for development and single-box runs,
+where nothing off-host can reach the port at all: set it and poll/deliver
+require the bearer (SHA-256 at rest, constant-time compare, sent by the runner
+as `SHIFT_GATEWAY_TOKEN`); leave it unset on loopback and they are open.
+
+The reason for removing it rather than deprecating it is the deployment that
+stands up on the token, works, and is never adopted. The mTLS path is then in
+the binary, never exercised, and everyone believes it is on.
+
+Eight routes share the control mux. Three are the runner's, and five are the
+hub's:
 
 ```
-POST /api/v1/gw/poll              park until work arrives (long-poll)   [authed]
-POST /api/v1/gw/deliver/{id}      hand the response back                [authed]
-GET  /healthz                     configured?, config version, runners parked
+POST /api/v1/gw/poll          park until work arrives (long-poll)  [runner]
+POST /api/v1/gw/deliver/{id}  hand the response back               [runner]
+GET  /healthz                 configured?, config version, parked runners
+
+POST /pair                    verify the hub's proof over the       [unadopted]
+                              install token, answer with this
+                              gateway's anchor fingerprint,
+                              certificate request and its own proof
+POST /adopt                   install both control CAs and the      [unadopted]
+                              first issued certificate
+GET  /csr                     return a certificate request for this [hub cert]
+                              gateway's key, plus its fingerprint
+POST /identity                install the certificate the hub       [hub cert]
+                              issued for that request; also the
+                              renewal path
+POST /config                  apply a pushed configuration whole,   [hub cert]
+                              or reject it with 422
 ```
+
+`/pair` and `/adopt` answer only while the gateway is unadopted and are gone
+afterwards, because leaving them open would keep offering adoption for a
+gateway that already has an owner. `/pair` returns one opaque 403 for a wrong
+token, a missing token and an already-adopted gateway alike, so probing the
+port distinguishes nothing. The other three require an adopted gateway and a
+verified hub certificate.
+
+`/identity` is the reason a lapsed certificate is recoverable rather than
+fatal: the gateway kept the gateway CA from adoption, so it can still verify
+the hub's client certificate while serving only its anchor, and the hub
+verifies the gateway by the key it pinned. Neither side needs the install
+token, which is why the token can be burned at adoption.
 
 One inbound request becomes **two** runner-side calls rather than one duplex
 connection. That costs an extra round trip on the deliver — sub-millisecond on
@@ -266,11 +341,20 @@ runner is inside the trust boundary, but its answer goes to the public
 internet, and "everything minus what we remembered to remove" is the shape that
 leaks an internal header the day someone adds one.
 
-**Measured** (`docs/bench-gateway.md`): platform overhead **0.26 ms p50 /
-0.47 ms p99**, and **26,852 req/s** on one gateway at 64 concurrent callers
-with zero errors — 268× the 100 tps that already counts as a very large
-integration deployment. Against a simulated 20 ms REST backend the platform
-adds **0.46 ms** at load.
+**Measured** (`docs/bench-gateway.md`): platform overhead **0.22 ms p50 /
+0.71 ms p99** — the single-caller `instant` row, which is the honest figure
+because there is no sleep to subtract and nothing to mis-estimate. Throughput
+on one gateway at 64 concurrent callers is **20,066 req/s over HTTP/2**
+(27,130 over HTTP/1.1; h2 costs ~0.7 ms p50 here, reproduced across three
+runs), with **zero transport errors**. Against a simulated 20 ms REST backend
+the platform adds **0.56 ms** at load, and that row records 42 × 503 — the
+gateway shedding when no runner was parked, which is the design working, not a
+failure.
+
+Read the throughput figure as gateway **dispatch**, not as work done: it
+measures the hop, not an execution. The number to quote for executions is
+**~9,300/sec on a single runner** — still 93× the 100 tps that already counts
+as a very large integration deployment.
 
 The benchmark models connectors as service-time *distributions* with jitter and
 a 1–3% spike arm, because a zero-latency stub measures Go's scheduler rather
@@ -289,10 +373,19 @@ caller's bearer token, source allowlist and body cap are ingress policy and have
 nothing to do with what a flow does with a record. Putting them in the flow
 would mean editing a flow to rotate a credential.
 
-Every edit funnels through one call site that audits AND raises the
-configuration generation. A change that audited without bumping would leave
-gateways serving policy the hub no longer believes in, and the drift the
-reconcile loop watches for is exactly that difference.
+Every edit funnels through one of two call sites in `hub/internal/api/routes.go`,
+and both raise the configuration generation. A change that landed without
+bumping would leave gateways serving policy the hub no longer believes in, and
+the drift the reconcile loop watches for is exactly that difference.
+
+`gatewayConfigChanged` audits and bumps, and handles edits to the gateway
+configuration itself. `rosterChanged` bumps only, for a change to the runner
+fleet, and leaves auditing to its caller deliberately: the caller already
+records the change under the right actor, so a runner registering is audited as
+itself and an admin decommissioning one as the admin. It also swallows its own
+error rather than failing the caller's operation, because the runner holds a
+valid credential either way and the roster is re-derived from hub state on the
+next pass.
 
 The hub's document type is a MIRROR of `gateway/internal/config` — separate
 modules, and the gateway's has no dependencies. Both sides parse

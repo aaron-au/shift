@@ -2,6 +2,17 @@
 
 MODULES := engine sdk pkg runner hub gateway connectors
 VERSION ?= dev
+
+## Gate tool versions. Pinned, not `@latest`: these tools decide whether every
+## other change is safe, so an upstream release must not reach the gate without
+## someone choosing it. Keep in lockstep with the `env:` block in
+## .github/workflows/ci.yml and the table in docs/dev/08-release-ops.md — a gate
+## that runs different tools locally than in CI is two gates, and the pre-push
+## hook exists precisely so it is one.
+GOVULNCHECK_VERSION   ?= v1.7.0
+ACTIONLINT_VERSION    ?= v1.7.7
+GITLEAKS_VERSION      ?= v8.30.1
+GOLANGCI_LINT_VERSION ?= v2.12.2
 LDFLAGS := -s -w -X github.com/aaron-au/shift/pkg/buildinfo.Version=$(VERSION)
 
 ## setup: one-time clone setup (enables the pre-push security gate)
@@ -118,16 +129,21 @@ vet:
 lint:
 	@for m in $(MODULES); do echo "--- lint $$m"; (cd $$m && golangci-lint run ./...) || exit 1; done
 
-## actions: lint GitHub Actions workflows (actionlint). Catches YAML/expr
-## errors the Go gate can't see — e.g. an unquoted `name:` value with a colon,
-## which GitHub rejects as a startup_failure that never reaches `make check`.
-## Fail-closed: no actionlint = gate failure, not a silent skip.
+## actions: lint GitHub Actions workflows (actionlint) and enforce the pinning
+## policy. actionlint catches YAML/expr errors the Go gate can't see — e.g. an
+## unquoted `name:` value with a colon, which GitHub rejects as a
+## startup_failure that never reaches `make check`. check-action-pins.sh
+## catches the other half: a `uses:` on a branch or tag, which is valid YAML and
+## runs whatever that ref points at today. Both fail-closed: a missing tool is a
+## gate failure, not a silent skip.
 actions:
-	@command -v actionlint >/dev/null || { echo "actionlint not installed: go install github.com/rhysd/actionlint/cmd/actionlint@latest"; exit 1; }
+	@command -v actionlint >/dev/null || { echo "actionlint not installed: go install github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)"; exit 1; }
 	actionlint
+	./scripts/check-action-pins.sh
 
 ## vuln: known-CVE scan with reachability analysis
 vuln:
+	@command -v govulncheck >/dev/null || { echo "govulncheck not installed: go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)"; exit 1; }
 	@for m in $(MODULES); do echo "--- govulncheck $$m"; (cd $$m && govulncheck ./...) || exit 1; done
 
 ## leaks: committed-secret scan (whole repo)

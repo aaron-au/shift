@@ -142,8 +142,8 @@ type Export struct {
 
 // SkippedFile is one file the walk could not parse.
 type SkippedFile struct {
-	File   string
-	Reason string
+	File   string `json:"file"`
+	Reason string `json:"reason"`
 }
 
 // skipDirs are export-tooling directories that hold sync bookkeeping and

@@ -203,6 +203,9 @@ func (r *Reader) Next(ctx context.Context) (*record.Batch, error) {
 func parseTyped(scratch *[]byte, t ColumnType, cell string) (record.Value, error) {
 	*scratch = append((*scratch)[:0], strings.TrimSpace(cell)...)
 	s := *scratch
+	//exhaustive:ignore
+	// A parse table for the exact kinds only; the string/int/float/bool types are
+	// handled by the caller and never reach here, and the default says so.
 	switch t {
 	case TypeDecimal:
 		return record.ParseDecimal(s)
@@ -229,7 +232,7 @@ func (r *Reader) cell(bld *record.Builder, t ColumnType, cell string) error {
 		}
 		n, err := strconv.ParseInt(cell, 10, 64)
 		if err != nil {
-			return fmt.Errorf("not an int: %q", cell)
+			return record.ErrNotInt
 		}
 		bld.Int(n)
 		return nil
@@ -240,7 +243,7 @@ func (r *Reader) cell(bld *record.Builder, t ColumnType, cell string) error {
 		}
 		f, err := strconv.ParseFloat(cell, 64)
 		if err != nil {
-			return fmt.Errorf("not a float: %q", cell)
+			return record.ErrNotFloat
 		}
 		bld.Float(f)
 		return nil
@@ -264,7 +267,7 @@ func (r *Reader) cell(bld *record.Builder, t ColumnType, cell string) error {
 		case "false", "FALSE", "False", "0", "f", "F", "no", "N", "n":
 			bld.Bool(false)
 		default:
-			return fmt.Errorf("not a bool: %q", cell)
+			return record.ErrNotBool
 		}
 		return nil
 	default:

@@ -1,11 +1,11 @@
 {
   "_note": "Recorded connector action surface — the LAST RELEASED shape. The compatibility gate (ADR-0047 §8) diffs the current build against this and refuses a declared compat class the diff cannot support. Regenerate deliberately with SHIFT_UPDATE_SURFACE=1 and review the diff; it is the only record of what was shipped.",
   "name": "soap",
-  "version": "0.2.0",
+  "version": "0.4.0",
   "compat": "behaviour-change",
   "descriptor": {
     "name": "soap",
-    "version": "0.2.0",
+    "version": "0.4.0",
     "actions": [
       {
         "action": "call",
@@ -70,6 +70,12 @@
             "allow_local": {
               "type": "boolean",
               "title": "Allow local/loopback and private/internal targets (SSRF guard off)",
+              "default": false
+            },
+            "allow_insecure_auth": {
+              "type": "boolean",
+              "title": "Allow basic auth over plaintext http",
+              "description": "Off by default: over http:// the password is readable by every hop and is the same on every call. Set only for an internal service where that is an accepted risk.",
               "default": false
             },
             "timeout_seconds": {

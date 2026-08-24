@@ -82,7 +82,7 @@ const connProps = `
     "password": {"type": "string", "title": "Password", "x-shift-secret": true},
     "private_key": {"type": "string", "title": "Private key (PEM)", "x-shift-secret": true},
     "host_key": {"type": "string", "title": "Host key", "description": "Server public key (authorized_keys line, e.g. 'ssh-ed25519 AAAA...'). Required unless allow_local."},
-    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off; also permits an unverified host key)", "default": false},
+    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off; also permits an unverified host key)", "description": "Only effective when the DEPLOYMENT permits it: an operator must set SHIFT_ALLOW_LOCAL_EGRESS=1 in the runner's environment. Without that, a flow setting this is refused when it is configured, and host_key stays mandatory.", "default": false},
     "timeout_seconds": {"type": "integer", "title": "Connect timeout (seconds)", "default": 30}`
 
 // Per-action schemas. get/put stream a file; list reads a directory; the op
@@ -161,6 +161,14 @@ func (c *config) validateConn() error {
 	if c.Password == "" && c.PrivateKey == "" {
 		return errors.New("sftp: password or private_key is required")
 	}
+	// allow_local asks for two privileges at once here — internal targets AND
+	// (with no host_key) an unverified SSH host key. Only the deployment can
+	// grant either (sdk.EnvAllowLocalEgress); hostKeyCallback re-checks the
+	// same capability, because an unverified host key is the more dangerous
+	// half and should not depend on a single call site staying correct.
+	if err := sdk.RequireLocalEgress("sftp", c.AllowLocal); err != nil {
+		return err
+	}
 	if c.Port == 0 {
 		c.Port = 22
 	}
@@ -213,19 +221,29 @@ func guard(allowLocal bool) func(string, string, syscall.RawConn) error {
 			if allowLocal {
 				return nil
 			}
-			return fmt.Errorf("sftp: refusing %s (loopback/link-local; set allow_local for dev use)", ip)
+			return fmt.Errorf("sftp: refusing %s (loopback/link-local; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		case ip.IsPrivate(), cgNAT.Contains(ip):
 			if allowLocal {
 				return nil
 			}
-			return fmt.Errorf("sftp: refusing %s (private/internal range; set allow_local to reach internal targets)", ip)
+			return fmt.Errorf("sftp: refusing %s (private/internal range; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		}
 		return nil
 	}
 }
 
 // hostKeyCallback verifies the server's key. A pinned host_key is required by
-// default (fail closed); allow_local permits an unverified key for dev/loopback.
+// default (fail closed).
+//
+// Skipping verification takes BOTH halves: the document asking for it
+// (allow_local) and the deployment permitting it (sdk.EnvAllowLocalEgress).
+// The document alone is not enough, and that is the point — an unverified host
+// key is a different and larger privilege than "which hosts are reachable". It
+// means the first machine to answer on that address gets the flow's SFTP
+// credentials and returns whatever files it likes, with nothing to notice
+// afterwards. validateConn already refuses a document that asks without the
+// grant; this second check is deliberate belt and braces, so the dangerous half
+// does not rest on one call site staying in the right order.
 func (c *config) hostKeyCallback() (ssh.HostKeyCallback, error) {
 	if c.HostKey != "" {
 		pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(c.HostKey))
@@ -234,10 +252,11 @@ func (c *config) hostKeyCallback() (ssh.HostKeyCallback, error) {
 		}
 		return ssh.FixedHostKey(pk), nil
 	}
-	if c.AllowLocal {
-		return ssh.InsecureIgnoreHostKey(), nil //nolint:gosec // G106: unverified host key gated behind explicit allow_local (dev/loopback)
+	if c.AllowLocal && sdk.LocalEgressAllowed() {
+		return ssh.InsecureIgnoreHostKey(), nil //nolint:gosec // G106: unverified host key needs BOTH the document's allow_local and the deployment's SHIFT_ALLOW_LOCAL_EGRESS
 	}
-	return nil, errors.New("sftp: host_key is required (or set allow_local for dev/loopback use)")
+	return nil, errors.New("sftp: host_key is required; skipping verification needs allow_local in the flow " +
+		"AND " + sdk.EnvAllowLocalEgress + "=1 in the runner's environment (set by an operator, not the flow)")
 }
 
 func (c *config) authMethods() ([]ssh.AuthMethod, error) {

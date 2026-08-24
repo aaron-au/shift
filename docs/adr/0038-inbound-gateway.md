@@ -2,7 +2,21 @@
 
 Date: 2026-08-04
 
-Status: **Designed**
+Status: **BUILT (2026-08-06, `2e4c237`).** `gatewayd` is the third binary
+(`gateway/`, stdlib-only by depguard rule): config model, poll registry,
+ingress (auth, allowlists, header handling, routing, streaming), the
+runner-facing control listener, label-selector placement, and strip-then-stamp
+identity — with the runner side in `runner/internal/gwclient`. The date is when
+`deploy/k8s` first ran it end to end; `gatewayd` itself landed a day earlier
+(`3caddac`) and later commits through 2026-08-08 (`987e6bc`) completed hub
+ownership.
+
+§6a's shared secret is superseded by **ADR-0041** (mutual TLS, hub-asserted
+labels) and its configuration push by **ADR-0049** (adoption on a one-time
+install token). Not built: the proxy routes of **ADR-0040**, and hub-generated
+install material — gateway records and install tokens are still hand-copied.
+
+Originally: **Designed.**
 
 Supersedes the ingress half of **ADR-0016**: runners no longer host a publicly
 reachable surface. The two-plane split, the payload/control separation, and the
@@ -563,13 +577,15 @@ decisions, and a reader should see it stated rather than infer it.
   easy approval. It also removes the liveness-tracking the gateway would
   otherwise need: the runners holding a poll are the available runners, and
   they poll only when capacity-gated admission lets them.
-- **Latency cost is expected to be small and must be measured.** The trigger
-  path's fixed cost is ~200µs today (`docs/dev/04-runner.md`), and a streaming
-  proxy on a private network should add a few hundred µs plus sub-millisecond
-  RTT — well under 1ms on a LAN, not the tens of milliseconds a cross-region
-  hop would cost. This is an estimate from existing measurements, not a
-  measurement; a gateway benchmark is part of the build's definition of done,
-  because it decides whether synchronous request-reply survives the extra hop.
+- **Latency cost is small, and it was measured.** The estimate here was a few
+  hundred µs plus sub-millisecond RTT, under 1 ms on a LAN. `docs/bench-gateway.md`
+  measures caller → gateway → parked runner → back, over real HTTP on both hops
+  and over mutual TLS: **0.22 ms p50 and 0.71 ms p99 of platform overhead** at
+  one concurrent caller, and **20,066 req/s** through a single gateway at 64
+  concurrent (27,130 over HTTP/1.1) with no errors. Read the throughput figure
+  as gateway dispatch rate, not executions — the runner behind it is a stub, so
+  it is the ceiling this hop imposes rather than the platform's. Synchronous
+  request-reply survives the extra hop with room to spare.
 
 ## Open questions
 

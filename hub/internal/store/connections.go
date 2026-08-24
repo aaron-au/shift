@@ -42,7 +42,7 @@ func (s *Store) UpsertConnection(ctx context.Context, name, connector string, co
 
 // Connections lists the account's connections, by name.
 func (s *Store) Connections(ctx context.Context) ([]Connection, error) {
-	return s.queryConnections(ctx,
+	return queryConnections(ctx, s.pool,
 		`SELECT name, connector, config, version, created_at, updated_at FROM connections
 		 WHERE account_id = $1 ORDER BY name`, accountID(ctx))
 }
@@ -51,9 +51,33 @@ func (s *Store) Connections(ctx context.Context) ([]Connection, error) {
 // simply absent from the result — callers decide whether that is an
 // error, matching SecretEnvelopes.
 func (s *Store) ConnectionsByName(ctx context.Context, names []string) ([]Connection, error) {
-	return s.queryConnections(ctx,
+	return queryConnectionsIn(ctx, s.pool, accountID(ctx), names)
+}
+
+// queryConnectionsIn is ConnectionsByName against an explicit querier, so the
+// grant path can read connections inside the same snapshot that verified the
+// grant (ADR-0055 §2). Reading them on a separate connection would let a
+// connection be edited between the check and the answer.
+func queryConnectionsIn(ctx context.Context, q querier, account string, names []string) ([]Connection, error) {
+	return queryConnections(ctx, q,
 		`SELECT name, connector, config, version, created_at, updated_at FROM connections
-		 WHERE account_id = $1 AND name = ANY($2) ORDER BY name`, accountID(ctx), names)
+		 WHERE account_id = $1 AND name = ANY($2) ORDER BY name`, account, names)
+}
+
+// missingNames returns the requested names with no stored connection, sorted
+// so a message built from it is stable.
+func missingNames(want []string, got []Connection) []string {
+	found := make(map[string]bool, len(got))
+	for _, c := range got {
+		found[c.Name] = true
+	}
+	var missing []string
+	for _, n := range want {
+		if !found[n] {
+			missing = append(missing, n)
+		}
+	}
+	return dedupe(missing)
 }
 
 // DeleteConnection removes the named connection.
@@ -117,8 +141,8 @@ func (s *Store) FlowsUsingConnection(ctx context.Context, name string) ([]string
 	return using, rows.Err()
 }
 
-func (s *Store) queryConnections(ctx context.Context, sql string, args ...any) ([]Connection, error) {
-	rows, err := s.pool.Query(ctx, sql, args...)
+func queryConnections(ctx context.Context, q querier, sql string, args ...any) ([]Connection, error) {
+	rows, err := q.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -380,8 +380,8 @@ func parseJSON(doc string) (record.Value, error) {
 	return batch.Record(0), nil
 }
 
-var errEmpty = errStr("no record parsed")
+var errEmpty = constError("no record parsed")
 
-type errStr string
+type constError string
 
-func (e errStr) Error() string { return string(e) }
+func (e constError) Error() string { return string(e) }

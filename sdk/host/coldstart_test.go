@@ -25,7 +25,7 @@ import (
 // the backoff is ever reintroduced — which is exactly the kind of regression
 // nothing else would catch, because everything still WORKS, just slowly.
 func TestColdStartIsNotGRPCBackoff(t *testing.T) {
-	t.Setenv("SHIFT_HOST_TEST_MODE", "serve")
+	mode := reexecMode("serve")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -34,7 +34,7 @@ func TestColdStartIsNotGRPCBackoff(t *testing.T) {
 	best := time.Hour
 	for range 3 {
 		start := time.Now()
-		p, err := Launch(ctx, os.Args[0], LaunchOptions{HandshakeTimeout: 15 * time.Second})
+		p, err := Launch(ctx, os.Args[0], LaunchOptions{Env: mode, HandshakeTimeout: 15 * time.Second})
 		if err != nil {
 			t.Fatalf("launch: %v", err)
 		}

@@ -107,9 +107,9 @@ func (w *Writer) record(rec record.Value) error {
 			// The single most important rule in this package. A silently
 			// truncated account number is indistinguishable from a real one
 			// downstream, and the system that receives it has no way to tell.
-			return fmt.Errorf("fixedw: column %q: value %q is %d bytes, column is %d; "+
+			return fmt.Errorf("fixedw: column %q: value is %d bytes, column is %d; "+
 				"widen the column or shorten the value — truncating would produce a "+
-				"plausible wrong value", c.Name, clip(text), len(text), c.Width)
+				"plausible wrong value", c.Name, len(text), c.Width)
 		}
 		if err := w.padded(text, c); err != nil {
 			return err
@@ -154,6 +154,10 @@ func (w *Writer) render(i int, c Column, v record.Value) ([]byte, error) {
 	}
 	switch c.Type {
 	case TypeString:
+		//exhaustive:ignore
+		// A string column takes anything renderable: the arms are the kinds that are
+		// ALREADY text and the default renders the rest canonically, which is the point
+		// of the branch.
 		switch v.Kind() {
 		case record.KindString, record.KindBytes:
 			w.cell = append(w.cell, v.Bytes()...)
@@ -230,15 +234,15 @@ func coefficientAt(v record.Value, scale int8) (int64, int8, error) {
 	}
 	for have < scale { // add implied places
 		if coef > (1<<62)/10 || coef < -(1<<62)/10 {
-			return 0, 0, fmt.Errorf("value %s does not fit scale %d", v.Text(), scale)
+			return 0, 0, fmt.Errorf("value does not fit scale %d", scale)
 		}
 		coef *= 10
 		have++
 	}
 	for have > scale { // drop places, but only zeros
 		if coef%10 != 0 {
-			return 0, 0, fmt.Errorf("value %s has more decimal places than the column's scale of %d; "+
-				"rounding it here would produce a plausible wrong amount", v.Text(), scale)
+			return 0, 0, fmt.Errorf("value has more decimal places than the column's scale of %d; "+
+				"rounding it here would produce a plausible wrong amount", scale)
 		}
 		coef /= 10
 		have--

@@ -156,8 +156,8 @@ func (s *server) Handshake(_ context.Context, req *connectorpb.HandshakeRequest)
 	for name := range s.c.Sinks {
 		resp.SinkActions = append(resp.SinkActions, name)
 	}
-	slices.Sort(resp.SourceActions)
-	slices.Sort(resp.SinkActions)
+	slices.Sort(resp.GetSourceActions())
+	slices.Sort(resp.GetSinkActions())
 	return resp, nil
 }
 
@@ -184,6 +184,13 @@ func (s *server) Describe(_ context.Context, _ *connectorpb.DescribeRequest) (*c
 			DocsUrl:     d.Meta.DocsURL,
 		}
 	}
+	// Every field BuildDescriptor sets has to be carried here, because this
+	// response is reassembled into a descriptor that gets signed. Dropping one
+	// does not fail — it produces a second, valid signature over a different
+	// description of the same binary. ConnectionSchema was dropped exactly that
+	// way until 2026-08-23; `TestBothDescriptorPathsAgree` is what keeps the
+	// next added field from repeating it.
+	resp.ConnectionSchema = d.ConnectionSchema
 	return resp, nil
 }
 

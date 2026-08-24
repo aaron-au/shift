@@ -40,6 +40,9 @@ func runOne(t *testing.T, prog *Program, build func(*record.Builder)) (map[strin
 	for i := range out.Len() {
 		v := out.Index(i)
 		text := v.Text()
+		//exhaustive:ignore
+		// A test helper for the kinds these cases produce; the default makes an
+		// unexpected kind visible in the failure.
 		switch v.Kind() {
 		case record.KindString, record.KindBytes:
 			text = v.String()

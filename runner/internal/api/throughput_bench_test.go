@@ -53,7 +53,8 @@ import (
 //     bounded number of invocations in flight — so accept rate cannot exceed
 //     completion rate and b.N measures real service time.
 //   - Measuring the instrument. Completion is read from the service's lifetime
-//     totals, NOT from the execution-report callback: reportWhenDone polls at
+//     totals, NOT from the execution-report callback: the reporter of the day
+//     (`reportWhenDone`, since replaced by the `OnDone` callback) polled at
 //     200ms, so gating on it capped the result at inFlight/200ms (140 tps for
 //     a path that does ~4500) — the benchmark was measuring its own poller.
 

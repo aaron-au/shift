@@ -43,8 +43,9 @@ func NewFlow(ctx context.Context, cfg FlowConfig) (*Flow, error) {
 			Scopes:       []string{oidc.ScopeOpenID, "profile", "email"},
 		},
 		verifier: &Verifier{
-			issuer:   cfg.IssuerURL,
-			verifier: provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
+			issuer:      cfg.IssuerURL,
+			groupsClaim: groupsClaim(cfg.GroupsClaim),
+			verifier:    provider.Verifier(&oidc.Config{ClientID: cfg.ClientID}),
 		},
 	}, nil
 }

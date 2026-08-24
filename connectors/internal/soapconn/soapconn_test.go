@@ -79,6 +79,7 @@ func callConfig(endpoint string, params map[string]string) []byte {
 // --- tests -------------------------------------------------------------------
 
 func TestCallParsesSuccessResponse(t *testing.T) {
+	allowLocalEgress(t)
 	var gotAction, gotCT, gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAction = r.Header.Get("SOAPAction")
@@ -154,6 +155,7 @@ func TestCallParsesSuccessResponse(t *testing.T) {
 }
 
 func TestCallSurfacesSOAP11Fault(t *testing.T) {
+	allowLocalEgress(t)
 	// SOAP faults arrive with HTTP 500 — the connector must still parse the
 	// body and turn the Fault into an error, not a bare status error.
 	srv := soapServer(t, http.StatusInternalServerError, fault11Body)
@@ -166,12 +168,20 @@ func TestCallSurfacesSOAP11Fault(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected a fault error, got nil")
 	}
-	if !strings.Contains(err.Error(), "fault") || !strings.Contains(err.Error(), "Unknown city code") {
-		t.Fatalf("fault error = %v, want it to mention the faultstring", err)
+	// The CODE identifies the fault and is reported; the faultstring is text
+	// the remote service wrote about our request and is withheld, because
+	// this error is stored durably by the hub and the hub never holds payload
+	// (ADR-0016, engine/record/parseerr.go).
+	if !strings.Contains(err.Error(), "soapenv:Server") {
+		t.Fatalf("fault error = %v, want it to name the faultcode", err)
+	}
+	if strings.Contains(err.Error(), "Unknown city code") {
+		t.Fatalf("the faultstring reached the error and would reach the hub: %v", err)
 	}
 }
 
 func TestCallSurfacesSOAP12Fault(t *testing.T) {
+	allowLocalEgress(t)
 	srv := soapServer(t, http.StatusInternalServerError, fault12Body)
 	s := &callSource{}
 	ctx := context.Background()
@@ -179,12 +189,16 @@ func TestCallSurfacesSOAP12Fault(t *testing.T) {
 		t.Fatalf("open: %v", err)
 	}
 	_, err := s.Next(ctx)
-	if err == nil || !strings.Contains(err.Error(), "Bad request payload") {
-		t.Fatalf("SOAP 1.2 fault error = %v, want the Reason text", err)
+	if err == nil || !strings.Contains(err.Error(), "env:Sender") {
+		t.Fatalf("SOAP 1.2 fault error = %v, want the Code/Value", err)
+	}
+	if strings.Contains(err.Error(), "Bad request payload") {
+		t.Fatalf("the Reason text reached the error and would reach the hub: %v", err)
 	}
 }
 
 func TestCallNon2xxWithoutFault(t *testing.T) {
+	allowLocalEgress(t)
 	srv := soapServer(t, http.StatusBadGateway, "upstream exploded")
 	s := &callSource{}
 	ctx := context.Background()
@@ -214,6 +228,7 @@ func TestSSRFGuardRefusesLoopbackByDefault(t *testing.T) {
 }
 
 func TestConfigValidation(t *testing.T) {
+	allowLocalEgress(t)
 	cases := map[string]string{
 		"missing endpoint": `{"envelope_template":"<x/>","allow_local":true}`,
 		"missing template": `{"endpoint":"http://h/svc","allow_local":true}`,

@@ -106,6 +106,8 @@ func (t ColumnType) String() string {
 
 // isNumeric reports whether the type right-aligns by default.
 func (t ColumnType) isNumeric() bool {
+	//exhaustive:ignore
+	// A predicate: the arms are the right-aligning types, the default is the rest.
 	switch t {
 	case TypeInt, TypeFloat, TypeDecimal, TypeZoned:
 		return true
@@ -232,6 +234,8 @@ func layoutFor(c Column) string {
 	if c.Layout != "" {
 		return c.Layout
 	}
+	//exhaustive:ignore
+	// Reached only for a temporal column; the default is TypeTimestamp's layout.
 	switch c.Type {
 	case TypeDate:
 		return "20060102"

@@ -1,7 +1,17 @@
 # ADR-0018: Connector config-schema discovery — signed manifest v2
 
 Date: 2026-07-20
-Status: Accepted (design); implementation in M5.5 (Studio Builder), phase A
+Status: **BUILT (2026-07-20, `edfcb4c`).** Connectors self-describe over the
+`Describe` RPC (`proto/connector/v1/connector.proto`) and the `describe` CLI
+mode (`sdk/server.go`), both reporting from one `sdk.Connector.Schemas`. The
+publisher extracts the catalog with `sdk/host.ExtractDescriptor` and binds its
+digest into the signed manifest (`consign.Manifest.DescriptorDigest`, the v2
+message). The hub stores the blob verbatim (migration
+`0008_connector_descriptor.sql`) and serves it on `resolve`/`list`; the studio
+decodes it client-side to build the action picker and config forms
+(`hub/internal/api/ui.html`). The hub never parses it.
+
+Originally: **Accepted (design); implementation in M5.5 (Studio Builder), phase A.**
 
 ## Context
 

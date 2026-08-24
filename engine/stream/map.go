@@ -212,6 +212,9 @@ func emitCoerced(bld *record.Builder, v record.Value, f *MapField, scratch *[]by
 // appendStringified renders a scalar value into dst (for concat and string
 // coercion). A container is an error; null renders as empty.
 func appendStringified(dst []byte, v record.Value) ([]byte, error) {
+	//exhaustive:ignore
+	// The arms are every scalar; the default is the containers, which have no
+	// string rendering.
 	switch v.Kind() {
 	case record.KindString, record.KindBytes:
 		return append(dst, v.Bytes()...), nil

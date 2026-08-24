@@ -63,13 +63,23 @@ func New(opts Options) *Loop {
 }
 
 // hubFetch wires the binder to the hub's one-round-trip task-config call.
+//
+// The grant comes STRAIGHT THROUGH from the lease (ADR-0055): a queued task
+// already holds the capability the hub issued in the claim transaction, so
+// this path never asks for one. The flow name is unused here for the same
+// reason — it is what the non-queue paths authorize against, and a queued task
+// authorizes against its live lease instead.
 func hubFetch(c *hubclient.Client) bind.Fetch {
 	if c == nil {
 		return nil
 	}
-	return bind.FetchFrom(c.ResolveTaskConfig, func(hc hubclient.Connection) bind.Connection {
-		return bind.Connection{Connector: hc.Connector, Config: hc.Config}
-	})
+	return bind.FetchFrom(
+		func(ctx context.Context, g bind.Grant, _ string, conns, secrets []string) (map[string]hubclient.Connection, map[string]string, error) {
+			return c.ResolveTaskConfig(ctx, hubclient.TaskGrant(g), conns, secrets)
+		},
+		func(hc hubclient.Connection) bind.Connection {
+			return bind.Connection{Connector: hc.Connector, Config: hc.Config}
+		})
 }
 
 // Status is the intake's dashboard snapshot.
@@ -158,7 +168,12 @@ func (l *Loop) execute(ctx context.Context, t *hubclient.LeasedTask, ttl time.Du
 
 	// Documents arrive from the hub with inert {"$secret": name} refs;
 	// plaintext exists only here, per task, never in the queue or logs.
-	doc, secretValues, err := l.secrets.Apply(ctx, doc)
+	//
+	// Exactly ONE Apply per attempt, and the grant is single-use (ADR-0055
+	// §2): a second resolution against the same grant is refused, which is why
+	// this call must stay the only one on this path. A re-dispatched attempt
+	// gets a fresh grant from its own claim.
+	doc, secretValues, err := l.secrets.Apply(ctx, bind.Grant(t.Grant), doc)
 	if err != nil {
 		l.report(t.ID, func(ctx context.Context) error {
 			// err carries secret names only, never values.
@@ -245,7 +260,7 @@ func (l *Loop) execute(ctx context.Context, t *hubclient.LeasedTask, ttl time.Du
 				return
 			}
 			switch lt.State {
-			case "completed":
+			case task.StateCompleted:
 				if leaseHeld {
 					res := resultOf(lt, localID)
 					slog.Info("task completed", "event", "task.completed",
@@ -256,7 +271,7 @@ func (l *Loop) execute(ctx context.Context, t *hubclient.LeasedTask, ttl time.Du
 					})
 				}
 				return
-			case "failed":
+			case task.StateFailed:
 				if leaseHeld {
 					msg := lt.Error
 					if lt.Handled {
@@ -275,8 +290,8 @@ func (l *Loop) execute(ctx context.Context, t *hubclient.LeasedTask, ttl time.Du
 					})
 				}
 				return
-			default:
-				// waiting/running: keep heartbeating.
+			case task.StateWaiting, task.StateRunning:
+				// Not terminal yet: keep heartbeating.
 			}
 		case <-done:
 			// Drain: the service finishes the task; heartbeats and reports
@@ -307,6 +322,19 @@ func resultOf(lt task.Task, localID string) hubclient.Result {
 	}
 	for _, op := range lt.Ops {
 		res.Ops = append(res.Ops, hubclient.OpStat(op))
+	}
+	for _, v := range lt.Verified {
+		vr := hubclient.VerifyReport{
+			Step: v.Step, In: v.In, Passed: v.Passed,
+			Rejected: v.Rejected, Overflow: v.Overflow,
+		}
+		for _, r := range v.Reasons {
+			vr.Reasons = append(vr.Reasons, hubclient.VerifyReasonCount{
+				VerifyReason: hubclient.VerifyReason{Path: r.Path, Rule: r.Rule},
+				Count:        r.Count,
+			})
+		}
+		res.Verified = append(res.Verified, vr)
 	}
 	return res
 }

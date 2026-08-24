@@ -101,6 +101,7 @@ func sourceConfig(t *testing.T, host string, port int, user, pass, path, format 
 }
 
 func TestSFTPSourceReadsNDJSON(t *testing.T) {
+	allowLocalEgress(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "in.ndjson")
 	if err := os.WriteFile(path, []byte("{\"i\":1}\n{\"i\":2}\n{\"i\":3}\n"), 0o600); err != nil {
@@ -135,6 +136,7 @@ func TestSFTPSourceReadsNDJSON(t *testing.T) {
 }
 
 func TestSFTPSinkRoundTrip(t *testing.T) {
+	allowLocalEgress(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "out.ndjson")
 	host, port, user, pass := startSFTPServer(t)
@@ -212,6 +214,7 @@ func connConfig(t *testing.T, host string, port int, user, pass string) []byte {
 }
 
 func TestSFTPList(t *testing.T) {
+	allowLocalEgress(t)
 	dir := t.TempDir()
 	for _, f := range []string{"a.txt", "b.txt"} {
 		if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o600); err != nil {
@@ -266,6 +269,7 @@ func opConfig(t *testing.T, host string, port int, user, pass string, extra ...[
 }
 
 func TestSFTPOps(t *testing.T) {
+	allowLocalEgress(t)
 	dir := t.TempDir()
 	host, port, user, pass := startSFTPServer(t)
 	ctx := context.Background()

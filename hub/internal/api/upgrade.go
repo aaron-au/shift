@@ -324,7 +324,16 @@ func (a *api) publishUpgradeBatch(w http.ResponseWriter, r *http.Request) {
 			failed = append(failed, map[string]string{"flow": f.Flow, "error": err.Error()})
 			continue
 		}
-		notices, _ := json.Marshal(a.noticesWithCurrency(r, f.Flow, f.Draft))
+		notices, err := json.Marshal(a.noticesWithCurrency(r, f.Flow, f.Draft))
+		if err != nil {
+			// The flow IS published; only its notice record failed to encode.
+			// Recording the publish without them keeps the batch's account true
+			// about what happened, which is what this row is for.
+			slog.Warn("publish notices could not be encoded",
+				"event", "hub.connector.upgrade_notices_failed",
+				"batch", id, "flow", f.Flow, "error", err.Error())
+			notices = nil
+		}
 		_ = a.st.RecordBatchPublish(r.Context(), id, f.Flow, notices)
 		published = append(published, f.Flow)
 	}

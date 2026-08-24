@@ -116,6 +116,7 @@ func TestAGzipEncodedBlobCannotInflateWithoutBound(t *testing.T) {
 // it would break real integrations. This one compresses about 30x — above
 // anything gzip achieves on mixed data, below the bound.
 func TestALegitimatelyCompressedBlobStillReads(t *testing.T) {
+	allowLocalEgress(t)
 	var out bytes.Buffer
 	zw, err := gzip.NewWriterLevel(&out, gzip.BestCompression)
 	if err != nil {

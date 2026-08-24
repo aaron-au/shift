@@ -60,6 +60,9 @@ func (c *constVal) equal(v record.Value) bool {
 	case constNumber:
 		// 1 and 1.0 are the same number to JSON Schema, so compare as numbers
 		// rather than by kind.
+		//exhaustive:ignore
+		// JSON compares 1 and 1.0 as the same number, so the arms are the numeric kinds
+		// and the default is "not a number, so not equal to this one".
 		switch v.Kind() {
 		case record.KindInt:
 			return float64(v.Int()) == c.f

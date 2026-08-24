@@ -144,7 +144,7 @@ func (r *Reader) readRecordTokens() ([]xml.Token, error) {
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			isRecord := false
+			var isRecord bool
 			if r.opts.RecordElement != "" {
 				isRecord = t.Name.Local == r.opts.RecordElement
 			} else {

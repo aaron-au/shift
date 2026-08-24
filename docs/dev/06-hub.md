@@ -2,7 +2,12 @@
 
 > Code: `hub/`. Decisions: ADR-0002 (topology/durability), ADR-0009
 > (control API), ADR-0010 (OIDC/tenancy/secrets), ADR-0011 (registry),
-> ADR-0012 (scheduler). Status: M4a + M4b complete.
+> ADR-0012 (scheduler). Status: M4a and M4b complete, and everything below is
+> built on top of them — M5d and M5.5 (studio), M6a–M6e (metrics, audit, rate
+> limiting, usage metering, marketplace), plus ADR-0047 (connector pinning,
+> currency, EOL, bulk upgrade), ADR-0048 (test tier), ADR-0054 (grants and
+> permissions) and ADR-0055 (task grants). `PLAN.md` is the milestone list of
+> record; this file describes what the code does.
 
 ## What the hub is (and is not)
 
@@ -16,7 +21,9 @@ the runner resolve path and nothing else.
 
 `hubd` itself is **stateless over Postgres**. Run N replicas behind any
 LB: the queue coordinates claims via `FOR UPDATE SKIP LOCKED`, migrations
-serialize on advisory lock 823400, scheduler passes on 823401. HA
+serialize on advisory lock 823400, scheduler passes on 823401, and
+bootstrap-admin seeding on 823402 (ADR-0054 §3 — replicas all start at
+once, so "only the first grant" has to be enforced, not hoped for). HA
 Postgres is the HA story (per ADR-0002).
 
 ## Module layout
@@ -26,12 +33,13 @@ hub/
   cmd/hubd/            flags/env, migrate-at-boot, HTTP(S) serving, scheduler loop
   cmd/shift-bootstrap/ compose-bundle one-shot: certs+KEK ("certs"), seed ("seed")
   internal/store/      pgx pool + embedded migrations + all SQL
-    migrations/00{01..11}_*.sql  schema (v5 core + 0006 direct_executions,
-                                 0007 webhooks, 0008 connector descriptor,
-                                 0009 audit account, 0010 usage_events,
-                                 0011 connections)
+    migrations/0001..0025_*.sql  schema, applied in filename order (see the
+                                 schema section below; the directory is the
+                                 authoritative list, this doc is not)
+    ── the .go files below are a sample; the packages are the full list ──
     runners.go         registration tokens, runner identity, secret auth
-    users.go           OIDC users (JIT upsert by issuer+subject), roles
+    users.go           OIDC users (identity + login audit), Users()
+    grants.go          identity_grants: membership + role resolution (ADR-0054)
     flows.go           flow upsert, monotonic versions, publish workflow
     queue.go           enqueue/claim/heartbeat/complete/fail + reaping (enqueueTx shared with FireDue)
     schedules.go       cron schedules + FireDue (the exactly-once core)
@@ -40,28 +48,48 @@ hub/
     registry.go        publisher keys, content-addressed blobs, versions
     stats.go           dashboard overview counters
   internal/api/        HTTP handlers; admin(OIDC/break-glass) + runner realms
+    ── again a sample: roughly one file per area, plus the embedded studio ──
     auth.go            identity context, middlewares, /auth/* browser login
-    secrets.go connections.go registry.go schedules.go dashboard.go ui.html
+    secrets.go connections.go registry.go schedules.go routes.go gateways.go
+    dashboard.go ui.html
+  internal/perm/       the permission vocabulary + the five fixed roles (ADR-0054)
   internal/oidcauth/   go-oidc wrapper (Verify + code-flow Exchange) + oidctest fake IdP
   internal/kek/        KEK Provider interface + local key-file impl
   internal/secrets/    envelope service (DEK seal/open, KEK rotate)
+  internal/pki/        the control-plane CA: issues runner and gateway client
+                       certificates (ADR-0044/0041)
   internal/scheduler/  tick loop + robfig/cron parser isolation (ParseCron/NextAfter)
+  internal/connpolicy/ per-deployment connector allow/deny (ADR-0015)
+  internal/gwsync/     derives each gateway's intended config from hub state
+  internal/gwpush/     pushes that config out to the gateways (ADR-0038)
+  internal/ratelimit/  per-process token-bucket limiter, three classes (ADR-0021)
+  internal/telemetry/  OTel meter behind a Prometheus exporter → GET /metrics (M6a)
   internal/pgtest/     test-only: SHIFT_TEST_PG or throwaway pg_ctl cluster
   e2e/                 crash recovery, exactly-once schedules, signed artifacts,
                        secrets-never-at-rest (real processes, real Postgres)
 ```
 
 Dependency direction: `hub → pkg/flowdoc + pkg/consign → engine/record`
-(path parsing for deploy-time validation only), plus vetted control-plane
-deps `go-oidc` (JWKS validation) and `robfig/cron` (parser only). The hub
-never imports `sdk`, `stream`, or anything that moves records.
+(path parsing for deploy-time validation only). The hub never imports `sdk`,
+`stream`, or anything that moves records. Its direct non-stdlib dependencies
+are the whole of `hub/go.mod`'s `require` block, and adding to that list is a
+decision, not a convenience:
 
-## Schema v6 (migrations/0001–0011)
+| Dependency | What for |
+|---|---|
+| `jackc/pgx/v5` | the Postgres driver and pool |
+| `coreos/go-oidc/v3` + `go-jose/go-jose/v4` + `golang.org/x/oauth2` | JWKS validation and the OIDC code flow |
+| `robfig/cron/v3` | cron parsing only, isolated behind `internal/scheduler` |
+| `prometheus/client_golang` + four `go.opentelemetry.io/otel` modules | the M6a metrics stack (`otel`, `otel/metric`, `otel/sdk/metric`, `otel/exporters/prometheus`) |
+| `golang.org/x/time` | the rate limiter's token bucket |
+
+## Schema (migrations/0001–0025)
 
 v1: `accounts` → `runner_registration_tokens` / `runners` (secrets stored
 as SHA-256 only) → `flows` + `flow_versions` → `tasks` → `task_attempts`
-→ `audit_log`. v2: `users` (OIDC identity = UNIQUE(issuer,subject), role
-admin|viewer), `secrets` (ciphertext + wrapped_dek + kek_id; AAD binds
+→ `audit_log`. v2: `users` (OIDC identity = UNIQUE(issuer,subject), plus a
+role — two values until `0024` widened it to five), `secrets` (ciphertext
++ wrapped_dek + kek_id; AAD binds
 ciphertext to the secret name). v3: `flow_versions.status`
 draft|published + `flows.published_version` — **version 0 resolves to the
 published version everywhere**. v4: `schedules` (cron, next_fire_at,
@@ -72,6 +100,21 @@ v6 adds, incrementally: `connector_versions.descriptor` (ADR-0018),
 `audit_log.account_id`, `direct_executions`, `webhooks`, `usage_events`,
 and `connections` (reusable connector config, ADR-0034 — references only,
 never a credential).
+
+Beyond v6 the series stops being versioned in prose and is simply applied in
+filename order — the directory is the authoritative list. In date order:
+`0012` task checkpoints (ADR-0037), `0013` async execution status (ADR-0042),
+`0014` runner certificates (ADR-0044), `0015`–`0017` gateways, install tokens
+and routes (ADR-0038/0049), `0018`–`0020` connector pins, compatibility and
+EOL (ADR-0047), `0021`–`0022` the test tier and its usage dimension
+(ADR-0048), `0023` bulk connector upgrades (ADR-0047 §9), `0024`
+`identity_grants` + the five-role vocabulary (ADR-0054), `0025` `task_grants`
+and `0026` `execution_intents` (ADR-0055).
+
+Also in v2's `users`: the `role` column's default was `admin` until `0024`
+made it `viewer`. That default was the ADR-0054 vulnerability, and it is
+recorded here because a schema history that hides its own mistakes teaches
+nobody anything.
 
 Task states: `queued → leased → completed | failed` (requeue loops
 `leased → queued`). Partial indexes: the claim scan, idempotency
@@ -112,8 +155,35 @@ enqueue (`effectiveMaxAttempts`, shared by `Enqueue` and `FireDue`) and a
 trigger cannot raise it — the flow's safety intent wins. Webhooks are
 runner-direct (ADR-0016), not hub-queued, so this policy does not apply to them.
 
+The heartbeat carries more than liveness. Under ADR-0037 it also brings the
+runner's **resume checkpoint** — `HeartbeatWithCheckpoint` writes the cursor
+(migration `0012_task_checkpoint.sql`) behind the same lease check as the
+heartbeat itself, and `Claim` hands it back on the next attempt. Gating the two
+together is the point: a runner whose lease expired has been superseded, and
+letting it write a cursor would let a zombie rewind the attempt that replaced
+it.
+
 Timing knobs (api.Options / hubd flags): `LeaseTTL` 30s default —
 runners heartbeat at TTL/3. Long-poll `wait_seconds` capped at 30s.
+`-status-sweep` sets how often expired async-execution rows and spent task
+grants are pruned.
+
+**Rate limiting (M6c, ADR-0021).** `api.Options.RateLimit` fronts the control
+API with a per-process token bucket (`internal/ratelimit`) in three classes,
+each **off by default** (`rps <= 0`):
+
+| Flag / env | Class | Keyed by |
+|---|---|---|
+| `-rl-admin-rps` / `SHIFT_HUB_RL_ADMIN_RPS` | admin | the authenticated human identity |
+| `-rl-runner-rps` / `SHIFT_HUB_RL_RUNNER_RPS` | runner | the runner id |
+| `-rl-public-rps` / `SHIFT_HUB_RL_PUBLIC_RPS` | public | client IP |
+
+The `public` class is the one that matters: `a.publicLimit` wraps every route
+that answers before authentication — the dashboard page, `/api/v1/authinfo`,
+`/metrics`, the three `/auth/*` legs and `POST /api/v1/runners/register`. Over
+limit is 429 + `Retry-After`. Limits are **per replica** by design. This is
+overload and abuse protection, not quota accounting; quota belongs to the
+external billing platform, which is not the hub (see "Usage metering").
 
 ## Scheduler (ADR-0012)
 
@@ -130,32 +200,82 @@ Proof: FireDue contention test (N schedules, 2 stores, exactly N tasks)
 
 ## Auth model (M4b)
 
-- **Admin realm**: OIDC bearer JWT (or the session cookie set by the
+- **Human realm**: OIDC bearer JWT (or the session cookie set by the
   `/auth/login → IdP → /auth/callback` browser flow — the cookie IS the
-  verified ID token; stateless, HA-safe). Users JIT-provision on
-  (issuer, subject); `viewer` role is read-only (non-GET → 403).
+  verified ID token; stateless, HA-safe).
   Break-glass `SHIFT_HUB_ADMIN_TOKEN` (≥16 chars, constant-time) stays
   for bootstrap/automation — audited as `admin:break-glass`, warn-logged
-  when OIDC is also on, unset it in production.
+  when OIDC is also on, unset it in production. It carries every permission:
+  a break-glass credential that cannot recover the deployment is not one.
+
+### Authorization: grants and permissions (ADR-0054)
+
+A verified token is **not** admitted on sight. Until ADR-0054 it was: users
+JIT-provisioned at the `users.role` column default of `admin`, so any identity
+the IdP would verify administered the whole control plane.
+
+- **Membership is a grant.** `identity_grants` maps an identity facet to a
+  role: `subject` (issuer+sub), `email` (verified only), or `group` (any entry
+  of the configurable groups claim, `SHIFT_HUB_OIDC_GROUPS_CLAIM`). Precedence
+  is subject → email → group; the first KIND that matches wins, and within the
+  group kind the most privileged role wins so adding a group never removes
+  access. **No grant ⇒ no access and no user row is written.** The API path
+  answers 401, the same opaque failure every other authentication outcome
+  gets, so it cannot be used as an oracle for which identities are known; the
+  browser callback answers 403 with a message naming what is missing, because
+  the caller is at a login page and a redirect loop reads as a broken hub. A
+  valid-but-unauthorized token must not become a database write.
+- **Roles are fixed permission sets**, defined once in `hub/internal/perm`:
+  `admin`, `publisher`, `developer`, `operator`, `viewer`. Every read
+  permission is named `<area>:read` and `viewer` is *defined* as the set of
+  them; a test asserts the two agree.
+- **Routes require a permission, not a role**: `a.can(perm.X, handler)`. The
+  two splits that carry the most weight are `flows:write` vs `flows:publish`
+  (author ≠ promote) and `secrets:write`, which no role but `admin` holds.
+- **Bootstrap**: the break-glass token, or `SHIFT_HUB_BOOTSTRAP_ADMIN`
+  (an email, or `issuer|subject`) which seeds one admin grant **only when no
+  grant exists at all** — inert on every boot after, so it is safe to leave in
+  a manifest and cannot re-grant a revoked identity.
+- **Administration**: `GET/PUT /api/v1/grants`, `DELETE /api/v1/grants/{id}`,
+  `GET /api/v1/users` — all `users:admin`. Grants are who MAY log in; users is
+  who has. A role is only authored on the grant, because a role edited on the
+  user row would be overwritten by the grant at the next login.
+- `GET /api/v1/me` returns the caller's permission set so the studio can hide
+  what it cannot use rather than discover a 403.
+- Upgrading: migration 0024 backfills a `subject` grant for every existing
+  user at their current role, so nobody is locked out; the change is that no
+  new stranger joins them.
 - **Runner realm**: a single-use registration token, then either a **client
   certificate** (ADR-0044, preferred) or the original per-runner bearer secret
   (SHA-256 only). See "Runner credentials" below.
-- `adminOrRunner` guards the endpoints both need (artifact resolve/fetch,
-  trusted keys).
-- Unauthenticated: `/` (static dashboard page), `/healthz`, `/readyz`,
-  `/metrics` (M6a), `/api/v1/authinfo` (which login methods exist — nothing
-  more).
+- `canOrRunner(need perm.P, …)` guards the endpoints both realms need
+  (artifact resolve/fetch, trusted keys). It was `adminOrRunner` until
+  ADR-0054; it now takes the permission the *human* side must hold, while the
+  runner side needs only to be a runner — these are the routes its own
+  signature-verification path depends on and it cannot ask a human for one. The
+  runner check runs first (a hash probe, against an IdP round trip), but a
+  failure there never short-circuits: an administrator whose credential needs no
+  database must still get in during the outage they are investigating.
+- Unauthenticated (rate-limited by the `public` class, keyed on client IP):
+  `/` (static dashboard page), `/healthz`, `/readyz`, `/metrics` (M6a),
+  `/api/v1/authinfo` (which login methods exist, nothing more), the browser
+  login legs `/auth/login`, `/auth/callback` and `/auth/logout`, and
+  `POST /api/v1/runners/register` — registration is pre-auth by definition and
+  spends a single-use token, so the limiter is what bounds guessing at it.
 
 ### Runner credentials: mTLS (ADR-0044)
 
-`SHIFT_HUB_RUNNER_CA_CERT` / `_KEY` load the control-plane CA (`internal/runnerca`)
-and the hub starts issuing runner client certificates:
+`SHIFT_HUB_RUNNER_CA_CERT` / `_KEY` (flags `-runner-ca-cert` / `-runner-ca-key`)
+load the control-plane CA and the hub starts issuing runner client
+certificates. The CA lives in **`internal/pki`**, which is also the one place in
+the platform that signs anything: it issues gateway certificates too
+(ADR-0049), and peers verify but never issue.
 
 | | |
 |---|---|
-| `POST /runners/register` `{token, name, csr}` | spends the single-use token, signs a certificate whose **subject is the runner id the hub just assigned**, returns cert + CA and **no secret** |
-| `POST /runners/certificate` `{csr}` (runner realm) | renewal, authenticated by the current certificate — no operator token |
-| `DELETE /runners/{id}` (admin) | decommission, which under mTLS **is** revocation |
+| `POST /api/v1/runners/register` `{token, name, csr}` | spends the single-use token, signs a certificate whose **subject is the runner id the hub just assigned**, returns cert + CA and **no secret** |
+| `POST /api/v1/runners/certificate` `{csr}` (runner realm) | renewal, authenticated by the current certificate — no operator token |
+| `DELETE /api/v1/runners/{id}` (admin) | decommission, which under mTLS **is** revocation |
 
 Rules the issuer holds:
 
@@ -184,12 +304,28 @@ which is the only thing `authRunner` reads. Schema v7 (`0014`) makes
 
 ## Audit log (M6b)
 
-`Store.Audit(actor, action, entity, detail)` appends an `audit_log` row;
-every human/admin **mutating** endpoint calls it (deploy/publish/execute,
-schedules, secrets + KEK rotate, connections, webhooks, publisher keys,
-connector
-publish, runner-token create, runner register). The `actor` comes from
-`actor(r)` — `user:<email>`, `admin:break-glass`, or `runner:<id>`.
+`Store.Audit(actor, action, entity, detail)` appends an `audit_log` row, and
+every human/admin **mutating** endpoint calls it. The `actor` comes from
+`actor(r)` — `user:<email>`, `admin:break-glass`, or `runner:<id>`. Grep for
+`Audit(` in `hub/internal/api/` for the current list; as of ADR-0055 it is:
+
+| Family | Actions |
+|---|---|
+| flows | `flow.deploy`, `flow.publish`, `task.enqueue` |
+| schedules | `schedule.put`, `schedule.delete` |
+| secrets | `secret.put`, `secret.delete`, `secret.access`, `kek.rotate` |
+| connections | `connection.put`, `connection.delete` |
+| webhooks | `webhook.upsert`, `webhook.delete` |
+| registry | `publisher-key.add`, `publisher-key.revoke`, `connector.publish`, `connector.yank`, `connector.unyank`, `connector.eol`, `connector.eol-clear`, `connector.collect`, `connector.upgrade-staged`, `connector.upgrade-published` |
+| runners | `runner-token.create`, `runner.register`, `runner.certificate.renew`, `runner.delete`, `runner.set-tier`, `runner.set-labels` |
+| gateways | `gateway.create`, `gateway.adopt`, `gateway.rotate-adoption`, `gateway.delete`, `gateway.set-trusted-proxies`, `route.create`, `route.delete`, `route.rotate-token` |
+| authorization | `grant.put`, `grant.delete` |
+| task grants | `task_grant.issue`, `task_grant.consume`, `task_grant.denied` (names only, never values) |
+| execution intents | `execution_intent.open`, `execution_intent.denied` — the open row records the flow, the pinned VERSION, and which exposure justified it, because removing that exposure is the remediation |
+
+The gateway and route actions all go through `gatewayConfigChanged`, which
+audits **and** raises the gateway config generation in one call, so a change
+cannot be recorded without also being pushed.
 
 - **Read path:** `GET /api/v1/audit` (admin realm) — newest-first,
   account-scoped, keyset-paginated by descending id. Filters: `action`
@@ -218,6 +354,129 @@ with a sentinel). Every access = one `secret.access` audit row. KEK
 rotation: new file active + old in `SHIFT_HUB_KEK_FILES_OLD` → restart →
 `POST /api/v1/keys/rotate` (re-wraps DEKs only) → retire old file.
 Without a KEK configured the secrets endpoints don't exist.
+
+### Task grants: which secrets a runner may pull (ADR-0055)
+
+ADR-0010 settled *where* resolution happens. It did not settle *what* a
+runner may resolve, and until ADR-0055 the answer was "everything in the
+tenant": `/secrets/resolve` took a caller-supplied list of names bound to
+the account and to nothing else. One compromised runner process — the
+component most exposed by design, since it reaches into customer networks
+and hosts third-party connector binaries — drained the account in a
+handful of requests.
+
+A **task grant** binds a resolve request to the work that justifies it.
+
+- `store.Claim` issues one **in the same transaction as the lease**. There
+  is no state where a lease exists without its grant. It records the
+  account, runner, task and attempt, an expiry equal to the lease expiry,
+  the SHA-256 of a 256-bit token (hash only, like every other credential
+  here), and the exact names reachable from that task's document:
+  `SecretRefs()`, the connections it uses, **and the secret references
+  inside those connections**. That last step is not optional — merging a
+  connection introduces references the document never carried, so a grant
+  that stopped at the document would break every flow using ADR-0034
+  connections.
+- The lease response gains `grant: {"id":…, "token":…}`, a **sibling** of
+  `task`, never a field inside it — `store.Task` is serialised by task
+  reads and the dashboard, and a live token must not travel there. The
+  token is returned once.
+- All three resolve routes (`/secrets/resolve`, `/connections/resolve`,
+  `/task-config/resolve`) require `X-Shift-Task-Grant: <id>.<token>` and
+  answer **403** without it. `ConsumeTaskGrant` checks, in one
+  transaction: the grant exists; its hash matches (constant-time); it is
+  unconsumed and unexpired; `account_id` matches the caller's account;
+  `runner_id` matches the calling runner (a grant is **not**
+  bearer-transferable); the task is *still* `leased` by that runner with
+  an unexpired lease; and every requested name is in the granted set.
+  Anything else is one opaque 403 — distinguishing "wrong runner" from
+  "already consumed" is an oracle.
+- **Consume last.** `ResolveUnderGrant` verifies, loads the connections,
+  folds in their secret references, re-checks the folded set, decrypts,
+  and *then* consumes. The first cut had this backwards and spent the
+  grant before doing any of the work, so a connection deleted mid-flight
+  or a KEK provider having a bad minute burned the runner's one use on a
+  request that returned nothing. Two transactions, not one: `kek.Provider`
+  may be a remote KMS, and holding a row lock across someone else's
+  network call is how a slow dependency stalls a hub. The first is `READ
+  ONLY` so a write added to it later fails loudly; the second re-runs
+  every check and performs the conditional `UPDATE` that is the real
+  single-use arbiter.
+- The **live-lease** check is what makes this more than a token. A runner
+  whose lease expired is already forbidden to report results (ADR-0009
+  zombie-result rejection); it is now equally forbidden to decrypt.
+- **Single use.** The runner resolves exactly once per attempt
+  (`bind.Apply`, one round trip, before the pipeline is built), so a
+  second use is a bug or a replay. A re-dispatched attempt gets a fresh
+  grant from its own claim.
+- `/task-config/resolve` folds in the secrets a connection itself
+  references. Those were never in the request, so they are checked against
+  the granted set separately before decryption — a connection edited
+  between claim and resolve must not widen the grant.
+
+Every issue and every consume writes an audit row (`task_grant.issue`,
+`task_grant.consume`, `task_grant.denied`) carrying **names only**.
+
+### Execution intents: non-queue work, ADR-0055 §3
+
+**Non-queue executions** (webhook, gateway, direct, synchronous — ADR-0016)
+have no lease. A lease is not just a row: it is the hub picking a task, a
+version and a runner in one transaction, and everything above rests on it.
+So these paths need an equivalent, and until 2026-08-23 they had a bad
+one. `POST /api/v1/task-grants` took a runner-supplied `flow_name` and
+authorized it against the union of **every stored version** under it. That
+proved "some document with this name mentions this reference" and was
+being read as "this runner is executing that document now". A stolen
+runner credential could therefore mint grants for any flow in the tenant,
+and because drafts counted, anyone with `flows:write` could put a
+reference in an unpublished version and hand every runner in the fleet
+authority over it.
+
+The rule now is two steps, both runner realm:
+
+```
+POST /api/v1/executions/intent  {"id": "<invocation id>", "flow_name": …}
+POST /api/v1/task-grants        {"execution_id": …, "secret_names": […], "connection_names": […]}
+```
+
+The hub creates an **execution intent** (`execution_intents`, migration
+0026) only when the flow has a published version *and* the hub currently
+exposes it to this runner — an enabled webhook on it, or a gateway route
+to it whose label selector the runner's hub-asserted `runners.labels`
+satisfy (ADR-0038 §5, ADR-0041 §3). The intent pins that published version
+and the runner it belongs to, expires in two minutes, and is keyed by the
+invocation id, so re-declaring an invocation is a conflict rather than a
+second authorization. Unknown flow, unpublished flow and unexposed flow
+all answer the same 403 `flow_not_assigned`: told apart, they let a
+compromised runner enumerate the tenant's flows.
+
+`IssueGrantForIntent` spends it in one transaction and computes the
+authorized set from **that one version's** document plus the secrets
+inside the connections it uses. Never a union, so a draft-only reference
+is unreachable from this path by anyone. The grant inherits the intent's
+expiry.
+
+There is deliberately **no** exported "issue a grant for this scope" store
+method. Both issue sites first establish an assignment the hub made —
+`Claim` and `IssueGrantForIntent` — so the shape the review found cannot
+be called again by accident.
+
+The lost capability is real: a document POSTed straight at a runner's
+control API resolves secrets only if its flow name matches a published,
+exposed flow, and it gets that version's scope rather than its own.
+Authoring against an unpublished draft with live secrets now goes through
+the queue, where the lease is the assignment.
+
+A stored row rather than a signed capability, deliberately (ADR-0055 §4):
+an HMAC needs no table, but it cannot be revoked, cannot be single-use
+without a table anyway, and cannot check that the lease is still live.
+Expired and consumed grants are pruned by the existing `SweepStatus` pass
+(`SweepTaskGrants`).
+
+**Breaking wire change.** A pre-ADR-0055 runner sends no grant header and
+therefore cannot resolve anything: its tasks that reference a secret or a
+connection fail with `secret resolution: … 403`. Hub and runners upgrade
+together. Tasks referencing neither are unaffected.
 
 ## Connections (ADR-0034)
 
@@ -707,8 +966,12 @@ from each flow row's "Graph" button.
   `layout` field (`flowdoc.Document.Layout`, step-id → `{x,y}`, ignored by
   validation/`Plan`/engine; stale/missing keys fall back to auto-layout).
   Nodes drag (pointer deltas, 1:1 unscaled SVG).
-- *Editing (Phase C).* Add nodes (source/sink + the five transforms); delete
-  nodes (edges referencing them are cleared); wire edges by dragging a node's
+- *Editing (Phase C).* Add nodes from the palette — one `connector` button
+  (ADR-0024: a connector is one node and the verb dropdown decides whether it
+  reads or writes, so there is no separate source and sink button), the five
+  transforms `filter`/`project`/`coerce`/`flatten`/`aggregate`, and the v3 DAG
+  nodes `tee`/`router`/`merge`. Delete nodes (edges referencing them are
+  cleared); wire edges by dragging a node's
   happy (▸, right) or fail (▾, bottom) port onto another node — happy sets
   `onSuccess` (a per-node toggle switches to `onComplete`), fail sets
   `onFailure`; click an edge to remove it. A minimal inline editor edits each
@@ -726,8 +989,11 @@ from each flow row's "Graph" button.
 - *Deploy.* "Deploy draft"/"Save layout" serialize the model with
   `cleanStep` (only type-relevant fields, dropping stale keys) and `PUT`
   `deployFlow` as a new draft. **`pkg/flowdoc` validation stays
-  authoritative** — a 422 is surfaced inline (`#gerr`), never re-implemented
-  client-side.
+  authoritative** — a 422 is surfaced inline in the builder window's own error
+  element (`st.errEl`, the window's `.b-err`), never re-implemented
+  client-side. It is per window rather than one page-wide banner because
+  builders are per flow, and two open at once must not overwrite each other's
+  errors.
 
 - *Design-time review (ADR-0042 §7).* `flowdoc.Review(doc)` returns advisory
   `Notice`s — warnings first, each namespaced under the check that produced
@@ -751,10 +1017,14 @@ from each flow row's "Graph" button.
 **Windowed shell (Phase E, ADR-0019).** The dashboard is an "OS-lite" desktop:
 a left **dock** of tools, each toggling a draggable/resizable/closable
 **window** (`initShell` + a small window manager). One singleton window per
-tool — Overview, Flows, Builder, Tasks, Executions, Runners, Connectors,
-Secrets — each wrapping the original render target by its unchanged id, so
-`refresh()` and the render functions are untouched. The builder is now a
-**window** (not a modal), so the canvas and the Tasks list sit side by side.
+dock tool — Overview, Flows, Tasks, Executions, Runners, Connections,
+Gateways, Routes, **Marketplace** (the connector window, `win-connectors`),
+Secrets, Audit, Usage — each wrapping the original render target by its
+unchanged id, so `refresh()` and the render functions are untouched. The
+builder is deliberately **not** one of them: it is a window rather than a
+modal, but builders are per flow and created on demand, so the dock carries a
+"New flow" launcher instead of a builder toggle. That is why the canvas and the
+Tasks list sit side by side, and why two flows can be open at once.
 Window open/position/size/z-order is **browser-only** state
 (`localStorage`, never sent to the hub — it is not flow data); first run
 opens Overview+Flows+Tasks. Flows rows carry a **version picker + Publish**
@@ -846,9 +1116,24 @@ head -c 32 /dev/urandom > kek.bin && chmod 600 kek.bin
 SHIFT_HUB_ADMIN_TOKEN=$(openssl rand -hex 16) \
   bin/hubd -db postgres://shift:shift-dev-only@localhost:5432/shift \
            -kek-file kek.bin \
+           [-listen 0.0.0.0:8400 -tls-cert hub.pem -tls-key hub-key.pem] \
            [-oidc-issuer https://idp… -oidc-client-id shift-hub \
             -oidc-redirect-url https://hub…/auth/callback]
 ```
+
+`hubd -h` is the full list. The ones an operator reaches for beyond the above:
+
+| Flag | For |
+|---|---|
+| `-listen` | bind address, default **`127.0.0.1:8400`** (loopback); `-tls-cert` / `-tls-key` terminate TLS and are what a non-local bind wants |
+| `-runner-auth` | `mtls` \| `bearer` \| `both` (default), per ADR-0044 |
+| `-runner-ca-cert` / `-runner-ca-key` / `-runner-cert-ttl` | the runner CA and its issued lifetime (24h default) |
+| `-gateway-ca-cert` / `-gateway-ca-key` / `-gateway-cert-ttl` | the same for gateways (ADR-0049) |
+| `-sched-interval` / `-status-sweep` | scheduler tick (5s) and the status/grant prune pass (10m) |
+| `-rl-admin-rps` / `-rl-runner-rps` / `-rl-public-rps` | rate-limit classes, all off at 0 |
+| `-connector-allow` / `-connector-deny` | capability policy (ADR-0015) |
+| `-bootstrap-admin` / `-oidc-groups-claim` | first admin grant, and which claim carries groups (ADR-0054) |
+| `-kek-files-old` | old KEKs kept readable across a rotation |
 
 Deploy = `PUT /api/v1/flows/{name}`; **publish** =
 `POST /api/v1/flows/{name}/versions/{v}/publish` (new deploys are

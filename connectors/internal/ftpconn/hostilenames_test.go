@@ -136,6 +136,7 @@ func serveRecording(conn net.Conn, mu *sync.Mutex, got *[]string) {
 // The assertion is made on the wire, not on the returned error, because the
 // wire is where the extra command exists.
 func TestACarriageReturnInAPathCannotInjectASecondFTPCommand(t *testing.T) {
+	allowLocalEgress(t)
 	host, port, lines := recordingFTPServer(t)
 	cfg := fmt.Appendf(nil,
 		`{"host":%q,"port":%d,"user":"u","explicit_tls":false,"allow_local":true,"path":%q}`,
@@ -164,6 +165,7 @@ func TestACarriageReturnInAPathCannotInjectASecondFTPCommand(t *testing.T) {
 // on every path that reaches the wire, not just the one that was reported.
 // rename is the easy one to miss — it has two.
 func TestEveryVerbRefusesAControlCharacterInItsConfiguredPath(t *testing.T) {
+	allowLocalEgress(t)
 	const evil = "ok.ndjson\r\nDELE /etc/passwd"
 	base := `"host":"h","user":"u","explicit_tls":false,"allow_local":true`
 
@@ -245,6 +247,7 @@ func TestOrdinaryRemotePathsAreStillAccepted(t *testing.T) {
 // operates outside the directory the author listed, with this connector's
 // credentials.
 func TestAListingEntryThatEscapesTheListedDirectoryIsRefused(t *testing.T) {
+	allowLocalEgress(t)
 	for _, name := range hostileNames {
 		t.Run(fmt.Sprintf("%q", name), func(t *testing.T) {
 			fs := newFakeFS()
@@ -281,6 +284,7 @@ func joined(dir, name string) string {
 // legitimate on a real server and must survive — including the ones that
 // display misleadingly, which are an audit-trail hazard rather than a traversal.
 func TestAListingOfOrdinaryNamesStillSucceeds(t *testing.T) {
+	allowLocalEgress(t)
 	fs := newFakeFS()
 	for _, n := range legitimateNames {
 		fs.entries = append(fs.entries, &ftp.Entry{Name: n, Type: ftp.EntryTypeFile})

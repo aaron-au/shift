@@ -3,7 +3,9 @@ package smtpconn
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"mime"
 	"net/mail"
 	"regexp"
@@ -36,6 +38,9 @@ func substitute(tmpl string, rec record.Value) string {
 // Containers are not inlined (their kind name is returned) — a body template
 // should reference scalar fields.
 func valueString(v record.Value) string {
+	//exhaustive:ignore
+	// The arms are every scalar; a container renders as its kind name, as the doc
+	// comment above says.
 	switch v.Kind() {
 	case record.KindString, record.KindBytes:
 		return v.String()
@@ -62,7 +67,7 @@ func renderBody(rec record.Value) string {
 	}
 	var b strings.Builder
 	for i := 0; i < rec.Len(); i++ {
-		b.WriteString(string(rec.KeyAt(i)))
+		b.Write(rec.KeyAt(i))
 		b.WriteString(": ")
 		b.WriteString(valueString(rec.Index(i)))
 		b.WriteByte('\n')
@@ -98,17 +103,46 @@ func messageID(from string) string {
 	// crypto/rand.Read never returns an error on the platforms we target; a
 	// short read would still yield a usable (if less random) id.
 	_, _ = rand.Read(buf[:])
-	domain := "localhost"
+	return "<" + hex.EncodeToString(buf[:]) + "@" + senderDomain(from) + ">"
+}
+
+// stableMessageID derives a Message-ID from the task's idempotency key and the
+// message's ordinal within the task.
+//
+// Hub tasks are at-LEAST-once (ADR-0002): a lease that expires because a
+// runner died is re-dispatched, and the new attempt sends the same emails
+// again. Sending is the side effect this platform cannot take back, and a
+// random Message-ID per send makes the second copy indistinguishable from a
+// new message — to the receiving server, to a mailbox rule, and to the person
+// reading it. Derived from the key, a re-dispatched attempt reproduces the
+// same identifier for the same message, which is the field RFC 5322 defines
+// for exactly this ("the same message ... is the same message") and the one
+// receiving systems already deduplicate on.
+//
+// The key itself is hashed rather than embedded: a Message-ID is quoted into
+// bounce reports, mailing-list archives and threading headers, and the key
+// carries the task's identity (`sched:<flow>:<tick>`), which is control-plane
+// metadata that does not need to travel to every recipient.
+func stableMessageID(from, key string, ordinal int) string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%s:%d", key, ordinal))
+	return "<shift." + hex.EncodeToString(sum[:16]) + "@" + senderDomain(from) + ">"
+}
+
+// senderDomain is the domain part of the From address, or "localhost".
+func senderDomain(from string) string {
 	if at := strings.LastIndexByte(bareAddr(from), '@'); at >= 0 {
-		domain = bareAddr(from)[at+1:]
+		return bareAddr(from)[at+1:]
 	}
-	return "<" + hex.EncodeToString(buf[:]) + "@" + domain + ">"
+	return "localhost"
 }
 
 // buildMessage assembles an RFC 5322 message: sanitized address/subject
-// headers, a generated Date and Message-ID, and a UTF-8 text/plain body with
-// CRLF line endings. Subject is RFC 2047 encoded when it contains non-ASCII.
-func buildMessage(from string, to, cc []string, subject, body string, now time.Time) []byte {
+// headers, a Date, a Message-ID and a UTF-8 text/plain body with CRLF line
+// endings. Subject is RFC 2047 encoded when it contains non-ASCII.
+//
+// msgID is the caller's Message-ID — stable across a re-dispatched attempt
+// when the task carries an idempotency key, random otherwise.
+func buildMessage(from string, to, cc []string, subject, body, msgID string, now time.Time) []byte {
 	var b bytes.Buffer
 	writeHeader(&b, "From", sanitizeHeader(from))
 	writeHeader(&b, "To", sanitizeHeader(strings.Join(to, ", ")))
@@ -117,7 +151,7 @@ func buildMessage(from string, to, cc []string, subject, body string, now time.T
 	}
 	writeHeader(&b, "Subject", mime.QEncoding.Encode("utf-8", sanitizeHeader(subject)))
 	writeHeader(&b, "Date", now.Format(time.RFC1123Z))
-	writeHeader(&b, "Message-ID", messageID(from))
+	writeHeader(&b, "Message-ID", msgID)
 	b.WriteString("MIME-Version: 1.0\r\n")
 	b.WriteString("Content-Type: text/plain; charset=utf-8\r\n")
 	b.WriteString("Content-Transfer-Encoding: 8bit\r\n")

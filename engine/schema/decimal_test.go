@@ -99,20 +99,33 @@ func TestADecimalReportsItsExactValueInErrors(t *testing.T) {
 	}
 }
 
-// TestTemporalKindsCarryNoStringAssertions: a document this package validates
-// arrives as JSON or YAML and parses to strings, so a temporal value cannot
-// occur in one. If it somehow does, asserting string keywords against it would
-// invent a lexical form the schema never described — so it simply fails the
-// type check rather than being silently measured.
-func TestTemporalKindsCarryNoStringAssertions(t *testing.T) {
+// TestTemporalKindsCarryStringAssertions: a temporal value IS a string to a
+// schema, because JSON has no temporal type and the writers render these kinds
+// as RFC 3339 / ISO 8601 text — so the string keywords are asserted against
+// that text.
+//
+// This reverses what this test asserted before ADR-0053. The old rule ("a
+// document this package validates arrives as JSON, so a temporal value cannot
+// occur in one") was true while the package only validated control-plane
+// documents; a `verify` step now evaluates schemas against live records, where
+// a CSV or fixed-width source emits these kinds natively. See
+// temporal_test.go for the property that pins it: a record and its own JSON
+// rendering must get the same verdict.
+func TestTemporalKindsCarryStringAssertions(t *testing.T) {
 	s := compileOrFail(t, `{"type":"object","properties":{"v":{"type":"string","minLength":5}}}`)
 	ts := record.TimestampAt(time.Date(2026, 8, 8, 0, 0, 0, 0, time.UTC))
-	vs := s.Validate(oneField(ts), nil)
-	if len(vs) == 0 {
-		t.Fatal("a timestamp is not a JSON string; expected a type violation")
+	if vs := s.Validate(oneField(ts), nil); len(vs) != 0 {
+		t.Fatalf("a timestamp renders as a string longer than 5 characters: %v", vs)
 	}
-	// And the error names the value usefully rather than showing empty text.
-	if got := vs[0].String(); !strings.Contains(got, "2026-08-08") {
-		t.Errorf("violation %q should describe the value", got)
+
+	// And the text is measured, not assumed: 30 characters is longer than any
+	// rendering of an instant, so this must fail on the rendered length.
+	long := compileOrFail(t, `{"type":"object","properties":{"v":{"type":"string","minLength":30}}}`)
+	vs := long.Validate(oneField(ts), nil)
+	if len(vs) != 1 || vs[0].Rule != RuleMinLength {
+		t.Fatalf("expected one minLength violation against the rendered text, got %v", vs)
+	}
+	if got := vs[0].String(); !strings.Contains(got, "20") {
+		t.Errorf("violation %q should report the rendered length (20 characters)", got)
 	}
 }

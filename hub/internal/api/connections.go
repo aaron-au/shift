@@ -152,6 +152,11 @@ func (a *api) deleteConnection(w http.ResponseWriter, r *http.Request) {
 // for the connections its task's flow references, merges each into the
 // node config, and resolves the secret references separately (ADR-0034
 // §4). Documents only — no decryption happens here.
+//
+// It still requires a task grant (ADR-0055). A connection document is not a
+// credential, but it names the hosts, accounts and secret references a tenant
+// integrates against — a complete map of the estate — and it is the shortest
+// path to knowing which secret names are worth asking for.
 func (a *api) resolveConnections(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Names []string `json:"names"`
@@ -164,18 +169,15 @@ func (a *api) resolveConnections(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("names must list 1-100 connections"))
 		return
 	}
-	conns, err := a.st.ConnectionsByName(r.Context(), req.Names)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, errors.New("connection resolution failed"))
+	// The connections are loaded under the grant and the grant is spent only
+	// once they are all in hand: one that has been deleted is a 404 with the
+	// capability still unspent, not a burned use (ADR-0055 §2).
+	res, ok := a.resolveUnderGrant(w, r, nil, req.Names, nil)
+	if !ok {
 		return
 	}
-	if missing := missingConnections(req.Names, conns); len(missing) > 0 {
-		writeErrCode(w, http.StatusNotFound, "connection_missing",
-			fmt.Errorf("unknown connection(s): %s", strings.Join(missing, ", ")))
-		return
-	}
-	out := make(map[string]store.Connection, len(conns))
-	for _, c := range conns {
+	out := make(map[string]store.Connection, len(res.Connections))
+	for _, c := range res.Connections {
 		out[c.Name] = c
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"connections": out})
@@ -297,68 +299,43 @@ func (a *api) resolveTaskConfig(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("connections and secrets are limited to 100 each"))
 		return
 	}
-
-	conns := map[string]store.Connection{}
-	if len(req.Connections) > 0 {
-		found, err := a.st.ConnectionsByName(r.Context(), req.Connections)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, errors.New("connection resolution failed"))
-			return
-		}
-		if missing := missingConnections(req.Connections, found); len(missing) > 0 {
-			writeErrCode(w, http.StatusNotFound, "connection_missing",
-				fmt.Errorf("unknown connection(s): %s", strings.Join(missing, ", ")))
-			return
-		}
-		for _, c := range found {
-			conns[c.Name] = c
-		}
-	}
-
-	// Fold in whatever the connections themselves reference: the runner
-	// cannot know these names until it has the connections, and making it
-	// ask again is the round trip this endpoint removes.
-	want := map[string]bool{}
-	for _, n := range req.Secrets {
-		want[n] = true
-	}
-	for _, c := range conns {
-		refs, err := flowdoc.ConfigSecretRefs(c.Config)
-		if err != nil {
-			writeErr(w, http.StatusUnprocessableEntity,
-				fmt.Errorf("connection %q: %w", c.Name, err))
-			return
-		}
-		for _, n := range refs {
-			want[n] = true
-		}
-	}
-
+	// Loading the connections, folding in the secrets they themselves
+	// reference, and re-checking that folded set against the grant all happen
+	// inside the store call, under one snapshot — the runner cannot name a
+	// connection's own credential until it has the connection, and a name the
+	// grant does not cover is refused even though the request never carried
+	// it. The grant is spent only once the values are in hand.
 	values := map[string]string{}
-	if len(want) > 0 {
+	res, ok := a.resolveUnderGrant(w, r, req.Secrets, req.Connections, func(g *store.GrantedResolve) error {
+		if len(g.SecretNames) == 0 {
+			return nil
+		}
 		if a.opts.Secrets == nil {
 			writeErr(w, http.StatusUnprocessableEntity,
 				errors.New("task references secrets but the hub has no secret store configured"))
-			return
+			return errHandled
 		}
-		names := make([]string, 0, len(want))
-		for n := range want {
-			names = append(names, n)
-		}
-		sort.Strings(names)
 		var err error
-		values, err = a.opts.Secrets.Resolve(r.Context(), names)
+		values, err = a.opts.Secrets.Resolve(r.Context(), g.SecretNames)
 		if missing, ok := errors.AsType[*secrets.MissingError](err); ok {
 			writeErr(w, http.StatusNotFound, missing)
-			return
+			return errHandled
 		}
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, errors.New("secret resolution failed"))
-			return
+			return errHandled
 		}
-		for _, n := range names {
-			_ = a.st.Audit(r.Context(), actor(r), "secret.access", n, nil)
-		}
+		return nil
+	})
+	if !ok {
+		return
+	}
+	conns := make(map[string]store.Connection, len(res.Connections))
+	for _, c := range res.Connections {
+		conns[c.Name] = c
+	}
+	for _, n := range res.SecretNames {
+		_ = a.st.Audit(r.Context(), actor(r), "secret.access", n, nil)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

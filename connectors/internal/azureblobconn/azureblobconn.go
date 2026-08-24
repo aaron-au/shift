@@ -19,6 +19,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"syscall"
 	"time"
 
@@ -37,8 +38,14 @@ import (
 func Connector() sdk.Connector {
 	return sdk.Connector{
 		Name:    "azureblob",
-		Version: "0.5.0",
-		// Bounds gzip inflation on download (TC-020). This REFUSES input that
+		Version: "0.6.0",
+		// 0.6.0 checks the account name against Azure's own rule before it is
+		// interpolated into the service host. An account is not a label — it
+		// decides which HOST the connector talks to, and the network guard
+		// only sees the address that comes out of the URL. Refuses nothing
+		// Azure would issue; refuses a config that used to be accepted.
+		//
+		// 0.5.0 bounds gzip inflation on download (TC-020). This REFUSES input that
 		// was previously accepted — measured, a blob of 1,822,535 wire bytes
 		// inflated to 512 MiB and 7,780,738 records and completed with no
 		// error — so it is a behaviour change even though the config surface
@@ -76,7 +83,7 @@ const connProps = `
     "sas_url": {"type": "string", "title": "Container SAS URL", "description": "Container-scoped SAS URL (alternative to account credentials; container field then unused)", "x-shift-secret": true},
     "container": {"type": "string", "title": "Container", "description": "Blob container name (required unless a container SAS URL is used)"},
     "endpoint": {"type": "string", "title": "Blob endpoint", "description": "Override service endpoint for Azurite/custom clouds, e.g. http://127.0.0.1:10000/devstoreaccount1"},
-    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off; needed for Azurite)", "default": false}`
+    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off; needed for Azurite)", "description": "Only effective when the DEPLOYMENT permits it: an operator must set SHIFT_ALLOW_LOCAL_EGRESS=1 in the runner's environment. Without that, a flow setting this is refused when it is configured.", "default": false}`
 
 // Per-action schemas. get/put stream a single blob; list enumerates a prefix;
 // delete removes the configured blob and emits a status record.
@@ -157,6 +164,40 @@ func (c *config) validateAuth() error {
 	// the container named explicitly.
 	if c.SASURL == "" && c.Container == "" {
 		return errors.New("azureblob: container is required")
+	}
+	if err := validateAccountName(c.Account); err != nil {
+		return err
+	}
+	// allow_local asks to switch the network guard off; only the deployment
+	// can say yes (sdk.EnvAllowLocalEgress). Azurite on loopback is the
+	// legitimate case, and it is a deployment's call, not a flow author's.
+	return sdk.RequireLocalEgress("azureblob", c.AllowLocal)
+}
+
+// accountName is Azure's own rule for a storage account: 3–24 characters,
+// lowercase letters and digits only.
+var accountName = regexp.MustCompile(`^[a-z0-9]{3,24}$`)
+
+// validateAccountName checks the account before it is interpolated into the
+// service host.
+//
+// serviceURL builds "https://<account>.blob.core.windows.net/" by
+// substitution, so an unchecked account is a string that decides which HOST
+// this connector talks to: "evil.example.com/x" or "acct.blob.core.windows.net
+// @attacker.example" both parse into a URL pointing somewhere else. The
+// network guard sees only the address that comes out of that, so it cannot
+// tell the difference between a redirected request and an intended one.
+//
+// Checking against Azure's own naming rule refuses nothing legitimate: an
+// account name that fails this is not an account name Azure would issue.
+func validateAccountName(account string) error {
+	if account == "" {
+		return nil // not the account-key mode
+	}
+	if !accountName.MatchString(account) {
+		return errors.New("azureblob: account must be 3-24 lowercase letters and " +
+			"digits (Azure's own rule); it becomes the service hostname, so anything " +
+			"else would choose a different host")
 	}
 	return nil
 }
@@ -369,9 +410,9 @@ func checkAddr(allowLocal bool, address string) error {
 	}
 	switch {
 	case ip.IsLoopback(), ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast(), ip.IsUnspecified():
-		return fmt.Errorf("azureblob: refusing %s (loopback/link-local; set allow_local for dev/Azurite)", ip)
+		return fmt.Errorf("azureblob: refusing %s (loopback/link-local; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 	case ip.IsPrivate(), cgNAT.Contains(ip):
-		return fmt.Errorf("azureblob: refusing %s (private/internal range; set allow_local to reach internal targets)", ip)
+		return fmt.Errorf("azureblob: refusing %s (private/internal range; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 	}
 	return nil
 }

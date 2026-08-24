@@ -147,7 +147,12 @@ func startRunner(t *testing.T, hubURL, bin, name, listen string) *exec.Cmd {
 
 	cmd := exec.CommandContext(t.Context(), filepath.Join(bin, "runnerd"), //nolint:gosec // G204: binary we just built
 		"-hub", hubURL, "-listen", listen, "-connector-dir", bin, "-name", name)
-	cmd.Env = append(os.Environ(), "SHIFT_HUB_REG_TOKEN="+tok.Token)
+	// These scenarios point connectors at loopback httptest servers, which is
+	// exactly the case the deployment capability exists for (sdk.EnvAllowLocalEgress):
+	// `allow_local` in a flow document is a request, and the RUNNER's
+	// environment is where an operator grants it. This test process is the
+	// operator.
+	cmd.Env = append(os.Environ(), "SHIFT_HUB_REG_TOKEN="+tok.Token, "SHIFT_ALLOW_LOCAL_EGRESS=1")
 	cmd.Stdout = testWriter{t, name}
 	cmd.Stderr = testWriter{t, name}
 	if err := cmd.Start(); err != nil {

@@ -6,10 +6,12 @@
 //     routing key; the record is encoded as a JSON body with a JSON
 //     content-type.
 //   - consume (SOURCE): drain messages from a queue, emitting one record per
-//     message ({body, routing_key, exchange, headers, delivery_tag}); each
-//     message is acked after it is placed in the batch. Consumption is
-//     bounded (max_messages, or the queue draining empty) so Next always
-//     terminates — it never blocks waiting for new deliveries.
+//     message ({body, routing_key, exchange, headers, delivery_tag}). Messages
+//     are acknowledged when the run ends CLEANLY, not as they are read, so a
+//     failed flow redelivers rather than discards (see consume.go — an ack is
+//     a deletion). Consumption is bounded (max_messages, max_unacked, or the
+//     queue draining empty) so Next always terminates — it never blocks
+//     waiting for new deliveries.
 //
 // Credentials arrive already-resolved as plaintext (the runner resolves
 // {"$secret":...} refs before spawn — ADR-0010); this connector only tags
@@ -36,7 +38,15 @@ import (
 func Connector() sdk.Connector {
 	return sdk.Connector{
 		Name:    "amqp",
-		Version: "0.1.0",
+		Version: "0.2.0",
+		// behaviour-change: consume now acknowledges messages when the run
+		// ENDS CLEANLY rather than as each message is read. The config surface
+		// only gains two optional fields, but the meaning of a failed run
+		// changes — messages a failing flow read are redelivered instead of
+		// discarded, so a downstream that was quietly losing them now sees
+		// duplicates it is expected to handle by idempotency key (ADR-0002).
+		// `ack_mode: "on-read"` restores the previous behaviour deliberately.
+		Compat: "behaviour-change",
 		Meta: &sdk.ConnectorMeta{
 			Description: "AMQP 0-9-1 (RabbitMQ): publish records to an exchange, or consume records from a queue. SSRF-guarded.",
 			Category:    "messaging",
@@ -67,7 +77,7 @@ const connProps = `
     "password": {"type": "string", "title": "Password", "x-shift-secret": true},
     "vhost": {"type": "string", "title": "Virtual host", "default": "/"},
     "tls": {"type": "boolean", "title": "Use TLS (amqps)", "default": false},
-    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal brokers (SSRF guard off)", "default": false},
+    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal brokers (SSRF guard off)", "description": "Only effective when the DEPLOYMENT permits it: an operator must set SHIFT_ALLOW_LOCAL_EGRESS=1 in the runner's environment. Without that, a flow setting this is refused when it is configured.", "default": false},
     "timeout_seconds": {"type": "integer", "title": "Connect timeout (seconds)", "default": 30}`
 
 var (
@@ -82,7 +92,9 @@ var (
     "queue": {"type": "string", "title": "Queue", "description": "Queue to consume from"},
     "durable": {"type": "boolean", "title": "Declare queue durable", "default": false},
     "max_messages": {"type": "integer", "title": "Max messages", "description": "Stop after this many messages (0 = drain the queue then stop)", "default": 0},
-    "prefetch": {"type": "integer", "title": "Prefetch / batch size", "description": "Messages fetched per Next batch (also the channel QoS prefetch)", "default": 256}
+    "prefetch": {"type": "integer", "title": "Prefetch / batch size", "description": "Messages fetched per Next batch (also the channel QoS prefetch)", "default": 256},
+    "ack_mode": {"type": "string", "title": "Acknowledge messages", "enum": ["on-complete", "on-read"], "default": "on-complete", "description": "on-complete: acknowledge only after the run delivers, so a failed flow redelivers rather than discards. on-read: acknowledge as each message is read — faster, and messages read but not delivered are lost."},
+    "max_unacked": {"type": "integer", "title": "Max unacknowledged", "description": "Under on-complete, end the run once this many messages are held unacknowledged; the rest of the queue is the next run's work", "default": 10000}
   }}`
 )
 
@@ -114,6 +126,17 @@ type Config struct {
 	MaxMessages int    `json:"max_messages"` // consume
 	Prefetch    int    `json:"prefetch"`     // consume
 
+	// AckMode decides WHEN a consumed message is acknowledged, which decides
+	// what happens to it when a flow fails. See consume.go — the default
+	// ("on-complete") holds acks until the stream has been delivered, so a
+	// failure redelivers rather than discards.
+	AckMode string `json:"ack_mode"` // consume
+	// MaxUnacked bounds how many messages may be held unacknowledged at once
+	// under on-complete. Reaching it ends the run early — the rest of the
+	// queue is the next run's work — so a large queue cannot pin unbounded
+	// state in the broker.
+	MaxUnacked int `json:"max_unacked"` // consume
+
 	AllowLocal     bool `json:"allow_local"`
 	TimeoutSeconds int  `json:"timeout_seconds"`
 
@@ -129,6 +152,11 @@ type Config struct {
 func (c *Config) validateConn() error {
 	if c.URL == "" && c.Host == "" {
 		return errors.New("amqp: url or host is required")
+	}
+	// allow_local asks to switch the network guard off; only the deployment
+	// can say yes (sdk.EnvAllowLocalEgress).
+	if err := sdk.RequireLocalEgress("amqp", c.AllowLocal); err != nil {
+		return err
 	}
 	if c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = defaultTimeout
@@ -218,12 +246,12 @@ func guard(allowLocal bool) func(string, string, syscall.RawConn) error {
 			if allowLocal {
 				return nil
 			}
-			return fmt.Errorf("amqp: refusing %s (loopback/link-local; set allow_local for dev use)", ip)
+			return fmt.Errorf("amqp: refusing %s (loopback/link-local; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		case ip.IsPrivate(), cgNAT.Contains(ip):
 			if allowLocal {
 				return nil
 			}
-			return fmt.Errorf("amqp: refusing %s (private/internal range; set allow_local to reach internal brokers)", ip)
+			return fmt.Errorf("amqp: refusing %s (private/internal range; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		}
 		return nil
 	}

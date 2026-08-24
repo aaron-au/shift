@@ -46,7 +46,9 @@ func TestInboundShiftHeadersAreStrippedBeforeStamping(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer s3cret")
 	// Every spelling a caller might reach for.
 	r.Header.Set("X-Shift-Principal", "admin")
-	r.Header.Set("x-shift-principal", "admin") // Set canonicalises; belt and braces
+	//nolint:canonicalheader // the non-canonical spelling IS the input: the test
+	// asserts Set canonicalises it into the same key as the line above.
+	r.Header.Set("x-shift-principal", "admin")
 	r.Header["x-shift-client-ip"] = []string{"10.0.0.1"}
 	r.Header["X-SHIFT-ROUTE"] = []string{"/admin"}
 	r.Header.Set("X-Shift-Anything-At-All", "1")

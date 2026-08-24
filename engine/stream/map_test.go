@@ -3,6 +3,7 @@ package stream
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -40,8 +41,13 @@ func TestMapCoerceError(t *testing.T) {
 		{Out: []string{"n"}, From: record.MustParsePath("$.x"), FromSet: true, To: record.KindInt, ToSet: true},
 	})
 	_, err := p.Run(context.Background(), ndjson.NewWriter(&bytes.Buffer{}), "sink")
-	if err == nil || !strings.Contains(err.Error(), "parse") {
-		t.Fatalf("err = %v, want a parse error", err)
+	if !errors.Is(err, record.ErrNotInt) {
+		t.Fatalf("err = %v, want record.ErrNotInt", err)
+	}
+	// The value that failed is payload and must not be quoted back: this
+	// error reaches the hub's durable store (ADR-0016).
+	if strings.Contains(err.Error(), "notanumber") {
+		t.Fatalf("the rejected value reached the error message: %v", err)
 	}
 }
 

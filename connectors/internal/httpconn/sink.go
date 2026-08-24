@@ -67,11 +67,10 @@ func (s *postSink) Write(ctx context.Context, b *record.Batch) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		var body []byte
-		if dec, _, derr := s.cfg.decodeBody(resp); derr == nil {
-			body, _ = io.ReadAll(io.LimitReader(dec, 4<<10))
-		}
-		return fmt.Errorf("http: post %s: status %d: %.200s", s.cfg.URL, resp.StatusCode, body)
+		// Status only, never the body: a rejection body typically quotes the
+		// records it rejected, and this error reaches the hub's durable store
+		// (ADR-0016; see engine/record/parseerr.go).
+		return fmt.Errorf("http: post %s: status %d", s.cfg.URL, resp.StatusCode)
 	}
 	// Drain for connection reuse only — bounded, because the destination of a
 	// POST is as untrusted as any other remote: an endless success body would

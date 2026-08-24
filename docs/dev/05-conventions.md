@@ -3,17 +3,88 @@
 ## The gate (ADR-0006)
 
 `make check` is THE gate — identical locally, in the pre-push hook, and in
-CI. It runs: gofmt/goimports drift, `go vet`, golangci-lint (staticcheck,
-errcheck, **gosec**, noctx, errorlint, rowserrcheck, bodyclose…),
-`govulncheck` (reachability-based CVE scan), gitleaks, `actionlint`
-(GitHub Actions workflow YAML/expr + shellcheck over `run:` scripts, fail-closed),
-and `go test -race` across every module. Rules:
+CI. In order it runs: `fmt-check` (gofmt/goimports drift), `tidy-check`
+(`go mod tidy` per module, then fail on any `go.mod`/`go.sum` diff — on a clean
+CI checkout the mutation is discarded, locally the diff **is** the fix),
+`go vet`, golangci-lint (staticcheck, errcheck, **gosec**, noctx, errorlint,
+rowserrcheck, bodyclose…), `actionlint` (GitHub Actions workflow YAML/expr +
+shellcheck over `run:` scripts, fail-closed), `govulncheck` (reachability-based
+CVE scan), gitleaks, `go test -race` across every module, and the per-package
+coverage gate. Rules:
 
 - Findings are **fixed or suppressed inline** with
   `//nolint:<linter> // reason`. Blanket config exclusions need an ADR.
-- `-race` is never optional. `check` runs **`make cover`** as its test pass
-  (race-enabled coverage), so the coverage gate runs on every push — see
-  "Coverage gate" below. `make test` remains for a quick standalone run.
+- **Issue counts are uncapped.** golangci-lint's defaults truncate at 50 per
+  linter and 3 per identical message, silently. The gate still fails, but the
+  list you fix from would be a lie, and a sweep "finishes" with findings left
+  behind. `issues.max-issues-per-linter: 0`, `max-same-issues: 0`.
+
+### The enum gate: `exhaustive`
+
+`exhaustive` fails a `switch` over a named enum type that does not name every
+member — and deliberately **counts a `default:` clause as non-exhaustive**
+(`default-signifies-exhaustive: false`). That setting is the whole point. The
+defect it exists to catch is: an enum grows a member, and a switch with a
+`default:` keeps compiling while silently handling the new member as whatever
+the default assumed. ADR-0051 added `record.Kind` members
+(decimal/timestamp/date/time); turning `default-signifies-exhaustive` on drops
+the finding count by about three quarters and hides exactly that class. It
+found a live one — see §"Temporal kinds are string kinds to a schema" in
+[02-engine.md](02-engine.md).
+
+The cost is that a genuinely total `default` has to say so:
+
+```go
+//exhaustive:ignore
+// The arms are every SCALAR kind; the default is the containers, which have
+// no CSV cell at all — the error names the fix.
+switch v.Kind() {
+```
+
+The directive must be `//exhaustive:ignore` **on its own line** (no leading
+space, no trailing prose on that line), with the reason on the lines under it.
+Write the reason as a claim about totality — "the default is X, and X is
+correct" — not "noisy linter". If you cannot state why the default is total,
+that is the finding.
+
+Prefer naming the case over ignoring it where the arm is genuinely reachable:
+`task.Store.Update` names `StateWaiting` with a comment rather than leaving a
+`default:`, so adding a `State` fails the switch instead of silently leaking a
+gauge.
+
+The rest of the correctness set, and what each is actually for: `depguard`
+(the module-boundary build gate — see "Repo mechanics" below), `errchkjson`
+(an unchecked `Encode` to a `ResponseWriter` puts a truncated body on the wire
+and says nothing — excluded in tests, where the value is a literal), `musttag`,
+`canonicalheader`, `protogetter`, `sloglint`, `mirror`/`unconvert`/`perfsprint`
+(alloc round-trips, ADR-0003's thesis), `prealloc` (same thesis; excluded in
+tests, where allocation is irrelevant), `gocritic`, `nilerr`, `nilnesserr`,
+`recvcheck`, `errname`, `makezero`, `wastedassign`, `fatcontext`,
+`durationcheck`, `loggercheck`, `reassign`, `asasalint`, `bidichk`, `iface`,
+`gocheckcompilerdirectives`, `sqlclosecheck`, `usestdlibvars`, `misspell`,
+`copyloopvar`, and the two test-hygiene ones, `thelper` (helpers must call
+`t.Helper()`) and `tparallel`. `.golangci.yml` is the authority; if a linter
+is enabled there and missing here, the list is what is wrong.
+
+Three linters are deliberately **not** enabled. `unparam`'s findings here are
+almost all test helpers that legitimately take a constant argument today.
+`containedctx` flags the durability seams where a stored context is the design
+(ADR-0002). `contextcheck` flags the same seams from the other side — task
+execution must outlive the lease request that carried it (ADR-0002,
+at-least-once), and cleanup and reporting use fresh bounded timeouts on
+purpose; `noctx` already covers the real v0 lesson, which was context on HTTP
+and DB calls.
+- `-race` is never optional, and `check` runs **both** `make test` and
+  `make cover`. That is deliberate, not duplication (TC-015, ADR-0022
+  amendment 2026-08-09): `cover` sets `SHIFT_COVERAGE=1`, which **skips** the
+  connector-subprocess and hub/e2e tests to keep the coverage number
+  deterministic — and those are precisely the tests that prove crash recovery,
+  exactly-once scheduling, the signed-artifact supply chain,
+  secrets-never-at-rest and payload-never-to-hub. Dropping `test` here would
+  make the gate fast by not running the proofs of the doctrine, so do not
+  "optimise" it away. `make test` also runs `-shuffle=on -count=1`: shuffle
+  surfaces order-dependent tests, and `-count=1` defeats the test cache, since
+  a gate must never trust a stale pass.
 - Benchmarks (`make bench`) are a separate, currently non-blocking CI job that
   *does* hard-enforce RSS bounds (`shift-bench -max-rss`) and transport parity
   (`-max-ratio`). `make bench-report` renders the visible scenario table.
@@ -27,12 +98,29 @@ and `go test -race` across every module. Rules:
   `go.work`; cross-module deps use `replace ../x` so modules also build
   standalone. New module ⇒ add to `go.work` **and** `MODULES` in the
   Makefile (that's what the gate iterates).
-- **Dependency direction** (enforced by review): `connectors → sdk →
-  engine`; `engine` is stdlib-only, forever. Adding any dep to engine, or
-  any new dep tree elsewhere, deserves an ADR sentence at minimum.
+- **Dependency direction** (a build gate, not a review convention):
+  `connectors → sdk → engine`; `engine` is stdlib-only, forever. `depguard`
+  turns it into lint — seven path-scoped rule sets in `.golangci.yml`, so a
+  forbidden import fails `make lint` rather than waiting for a reviewer to
+  notice. The rules that carry the doctrine: `engine` and `pkg` are leaves,
+  `hub` and `runner` never import `sdk` or the engine's payload plane
+  (`stream`/`spill`/`mem`/`format`), and `gateway` imports none of them,
+  because what a DMZ box can import is a security property (ADR-0038 §3).
+  Adding any dep to engine, or any new dep tree elsewhere, deserves an ADR
+  sentence at minimum.
+
+  One trap if you edit those rules: `depguard` matches **absolute** paths, and
+  CI checks out under `/home/runner/work/…`, so a `**/runner/**` glob matches
+  every file in the repo. The runner rule is scoped to
+  `runner/{internal,cmd}` for that reason.
 - **Generated code** (`sdk/connectorpb`) is committed; regenerate with
   `make proto` (protoc + protoc-gen-go/go-grpc required locally).
-- **Binaries** build to `bin/` (gitignored). `make build` for the set.
+- **Binaries** build to `bin/` (gitignored). `make build` covers `runnerd`,
+  `hubd`, every `shift-connector-*`, `shift-consign`, `shift-bootstrap` and
+  `shift-boomi-analyze`. Two are **not** in it: `gatewayd`, which `make
+  images` builds straight into its OCI image and never into `bin/`, and
+  `shift-bench`, which `make bench` builds into `bin/` as its first step.
+  Build either directly if you want it on its own.
 
 ## Decision & documentation discipline
 
@@ -55,7 +143,7 @@ and `go test -race` across every module. Rules:
   (per-package override, else `default`); any gated package below its floor
   fails the build. **Excluded** (measured, not gated): `cmd/*`, `*/telemetry`,
   generated `connectorpb`, and test helpers (`pgtest`/`oidctest`/`sdktest`/
-  `e2e`).
+  `leaktest`/`e2e`). The exclusion regex lives in `scripts/coverage.sh`.
 - **Ratchet:** after adding tests, `make cover-bump` rewrites the thresholds to
   achieved-minus-2pp (floors only ever rise); review + commit the diff.
 - Artifacts land in `coverage/` (gitignored): `coverage.html` (browsable),

@@ -63,6 +63,7 @@ func gzipBomb(t *testing.T, inflated int) []byte {
 // records: streaming an arbitrarily large object is this connector's job, so
 // volume is not the threat. Amplification is.
 func TestAGzipEncodedObjectCannotInflateWithoutBound(t *testing.T) {
+	allowLocalEgress(t)
 	const inflated = 64 << 20 // 64 MiB from a few KB on the wire
 	bomb := gzipBomb(t, inflated)
 
@@ -120,6 +121,7 @@ func TestAGzipEncodedObjectCannotInflateWithoutBound(t *testing.T) {
 // this connector could not do at all: the compressed bytes went straight to the
 // record parser and surfaced as `unexpected character '\x1f'`.
 func TestALegitimatelyCompressedObjectStillReads(t *testing.T) {
+	allowLocalEgress(t)
 	var out bytes.Buffer
 	zw, err := gzip.NewWriterLevel(&out, gzip.BestCompression)
 	if err != nil {

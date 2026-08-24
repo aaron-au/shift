@@ -95,8 +95,8 @@ const connProps = `
     "port": {"type": "integer", "title": "Port", "default": 21},
     "user": {"type": "string", "title": "Username", "description": "Defaults to 'anonymous' when empty"},
     "password": {"type": "string", "title": "Password", "x-shift-secret": true},
-    "explicit_tls": {"type": "boolean", "title": "Explicit TLS (FTPS / AUTH TLS)", "description": "Encrypt the connection and verify the server certificate. On by default; plaintext credentials are refused unless allow_local.", "default": true},
-    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off; also permits plaintext credentials)", "default": false},
+    "explicit_tls": {"type": "boolean", "title": "Explicit TLS (FTPS / AUTH TLS)", "description": "Encrypt the connection and verify the server certificate. On by default; plaintext credentials are refused unless allow_local is BOTH set here and permitted by the deployment.", "default": true},
+    "allow_local": {"type": "boolean", "title": "Allow local/loopback and private/internal targets (network guard off; also permits plaintext credentials)", "description": "Only effective when the DEPLOYMENT permits it: an operator must set SHIFT_ALLOW_LOCAL_EGRESS=1 in the runner's environment. Without that, a flow setting this is refused when it is configured, and credentials over plaintext FTP stay refused.", "default": false},
     "insecure_tls": {"type": "boolean", "title": "Skip FTPS certificate verification (self-signed dev servers only)", "default": false},
     "timeout_seconds": {"type": "integer", "title": "Connect timeout (seconds)", "default": 30}`
 
@@ -187,11 +187,26 @@ func (c *config) validateConn() error {
 	if c.TimeoutSeconds <= 0 {
 		c.TimeoutSeconds = 30
 	}
-	// Refuse to send real credentials over an unencrypted control connection
-	// unless the operator has explicitly opted into local/dev use. Anonymous
-	// login (no password) over plaintext is permitted.
-	if !c.explicitTLS() && c.Password != "" && !c.AllowLocal {
-		return errors.New("ftp: refusing to send credentials over plaintext FTP; enable explicit_tls (FTPS) or set allow_local")
+	// allow_local asks to switch the network guard off; only the deployment
+	// can say yes (sdk.EnvAllowLocalEgress). Checked before the plaintext rule
+	// below so a flow that asks without the grant gets the error naming what
+	// an operator has to change, not a second-order complaint about TLS.
+	if err := sdk.RequireLocalEgress("ftp", c.AllowLocal); err != nil {
+		return err
+	}
+	// Refuse to send real credentials over an unencrypted control connection.
+	// Anonymous login (no password) over plaintext is permitted.
+	//
+	// The exemption takes BOTH halves — the document's allow_local and the
+	// deployment's grant — for the reason tlsConfig gives below: sending a
+	// password in the clear is a different privilege from choosing which hosts
+	// are reachable, and it is the more dangerous one. RequireLocalEgress above
+	// has already refused the document when the grant is absent; re-reading the
+	// capability here keeps the rule true on its own terms rather than by
+	// depending on the order of the checks in this function.
+	if !c.explicitTLS() && c.Password != "" && (!c.AllowLocal || !sdk.LocalEgressAllowed()) {
+		return errors.New("ftp: refusing to send credentials over plaintext FTP; enable explicit_tls (FTPS), " +
+			"or set allow_local in the flow AND " + sdk.EnvAllowLocalEgress + "=1 in the runner's environment")
 	}
 	return nil
 }
@@ -258,6 +273,12 @@ func validateRemotePath(field, p string) error {
 // MITM-able even when the certificate chain would have verified fine. The two
 // privileges are now separate: allow_local decides which hosts are reachable,
 // insecure_tls decides whether the certificate is trusted.
+//
+// That split is why the deployment capability (sdk.EnvAllowLocalEgress) gates
+// allow_local and NOT insecure_tls. Granting a runner the internal network is an
+// operator's decision about reachability; trusting an unverifiable certificate
+// is a per-target decision that belongs on the node, written down in the flow
+// document where a reviewer sees it.
 func (c *config) tlsConfig() *tls.Config {
 	cfg := &tls.Config{ServerName: c.Host, MinVersion: tls.VersionTLS12}
 	if c.InsecureTLS {
@@ -293,12 +314,12 @@ func guard(allowLocal bool) func(string, string, syscall.RawConn) error {
 			if allowLocal {
 				return nil
 			}
-			return fmt.Errorf("ftp: refusing %s (loopback/link-local; set allow_local for dev use)", ip)
+			return fmt.Errorf("ftp: refusing %s (loopback/link-local; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		case ip.IsPrivate(), cgNAT.Contains(ip):
 			if allowLocal {
 				return nil
 			}
-			return fmt.Errorf("ftp: refusing %s (private/internal range; set allow_local to reach internal targets)", ip)
+			return fmt.Errorf("ftp: refusing %s (private/internal range; set allow_local, and the deployment must grant %s)", ip, sdk.EnvAllowLocalEgress)
 		}
 		return nil
 	}

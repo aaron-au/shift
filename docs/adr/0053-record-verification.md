@@ -2,7 +2,15 @@
 
 Date: 2026-08-09
 
-Status: **Designed; build not started.** Extends ADR-0029 (the v3 DAG) by adding
+Status: **BUILT (2026-08-11).** `verify` is a flow-document node type
+(`pkg/flowdoc`), executed as a two-arm partition by the runner's DAG compiler
+(`runner/internal/service/verify.go`), reporting counts to the hub through the
+existing opaque result JSON. Register rows TC-025 and TC-026 are closed.
+Deferred from this build: the studio's authoring surface for the node (schema
+editor + "seed from connector"), which is UI work on a mechanism that already
+runs.
+
+Originally: **Designed; build not started.** Extends ADR-0029 (the v3 DAG) by adding
 one node type and no new execution concept. Extends ADR-0042 §4, which
 established synchronous schema verification for *webhook input*, to data a
 connector **fetched**. Consumes `engine/schema` (the ADR-0042 validator) as-is.

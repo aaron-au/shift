@@ -12,16 +12,80 @@ The host (runner) does, in order:
 1. Creates a fresh **0700** temp dir; picks `connector.sock` inside it.
 2. Generates a 32-byte random hex **token**.
 3. Spawns the binary with env vars `SHIFT_CONNECTOR_SOCKET` and
-   `SHIFT_CONNECTOR_TOKEN` (everything else inherited; stderr passes
-   through for connector logs).
-4. Dials the socket and retries `Handshake` every 50 ms until it answers
+   `SHIFT_CONNECTOR_TOKEN` — and an **allowlisted** environment, not the
+   runner's (see below). Stderr passes through for connector logs.
+4. **Waits for the socket file to appear** (`waitForSocket`, polling every
+   200 µs), then dials and retries `Handshake` every 50 ms until it answers
    (handshake **is** the readiness probe), the child exits (fail fast — a
    waiter goroutine watches `cmd.Wait`), or the timeout (10 s default)
-   passes.
+   passes. The order matters and is the whole of "Cold start: ~6 ms" below:
+   the 200 µs poll is what stops the first RPC racing the child's bind, and
+   the 50 ms retry is the fallback for when it does anyway.
 
 The connector side is all inside `sdk.Serve(connector)`: bind the socket,
 serve gRPC, honor SIGTERM/SIGINT and the `Shutdown` RPC via
 `GracefulStop` (in-flight streams drain).
+
+`Serve` also starts an **orphan watch**: every 2 s it checks `os.Getppid()`
+and exits 0 if the answer is 1. Runners are disposable at any moment
+(ADR-0002), so a `kill -9` on the runner would otherwise leave a connector
+re-parented to init, serving a socket nobody owns. This is the answer to "my
+connector exited on its own". It is on the subprocess path only — `ServeOn`,
+which `sdktest` uses to run a connector in-process, skips it.
+
+**The child's environment is an allowlist** (`sdk/host/env.go`). A connector
+used to inherit `os.Environ()`, which handed every connector — including a
+third-party one installed this morning — `SHIFT_HUB_CRED_FILE`,
+`SHIFT_HUB_KEK_FILE`, `SHIFT_HUB_ADMIN_TOKEN`, the OIDC client secret and, on
+a single-box deployment, the database DSN. Signing establishes *who published*
+a connector, not what it may read. Three tiers cross, nothing else does:
+
+| Tier | Contents | Changed by |
+|---|---|---|
+| Hygiene | `PATH` `HOME` `TMPDIR` `TZ` `LANG` `LC_ALL` `SSL_CERT_*` `*_PROXY` | code |
+| Connector-owned `SHIFT_` | `SHIFT_FS_ROOTS` (fsconn's deployment jail), `SHIFT_ALLOW_LOCAL_EGRESS` (the internal-network capability, below) | code review |
+| Deployment | names listed in `SHIFT_CONNECTOR_ENV_ALLOW`, for ambient cloud identity (`AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`, `AZURE_CLIENT_ID`…) | operator |
+
+A name in the third tier **may not start with `SHIFT_`** — otherwise the hole
+that exists for IRSA would be one typo away from handing back the runner's hub
+credential. To give a connector a value deliberately, use
+`host.LaunchOptions.Env`; setting a variable on the runner and hoping it
+arrives no longer works, and that is the point.
+
+**Reaching the internal network is a deployment capability, not a config field**
+(`SHIFT_ALLOW_LOCAL_EGRESS`, `sdk.RequireLocalEgress`). Every network connector
+carries a post-DNS guard that refuses loopback, link-local (including
+`169.254.169.254`), RFC1918/ULA and CGNAT, with an `allow_local` escape hatch for
+the deployment that legitimately targets an internal system. That hatch used to
+be ordinary flow configuration, so anyone who could author a flow could switch
+the guard off for their own step and reach the runner's loopback services, the
+pod network, the Kubernetes API or the cloud metadata endpoint. Bounding *who*
+may author a flow does not fix it: authoring is a design-time permission and must
+not silently carry the authority to open the runner's internal network.
+ADR-0015's connector allow/deny policy cannot answer it either — that is
+name-based and hub-wide, and a deployment needing the http connector at all has
+to permit it.
+
+So the document still *says* `allow_local` — the author declaring this step
+targets something internal — but saying it is a **request**, not a grant. The
+grant is `SHIFT_ALLOW_LOCAL_EGRESS=1` (or `true`, case-insensitive; anything
+else, including unset, is a refusal) in the **runner's** environment, which only
+an operator can set and which reaches a connector solely through the second tier
+above. A connector refuses the document at **config-validation time** with an
+error naming the variable — not in a dialer, where an author would learn only
+that a connection failed.
+
+Three connectors overload `allow_local` with a second, larger privilege, and
+each is gated on the same capability *at its point of use* as well as in
+validation: `sftp` (an unverified SSH host key), `ftp` (credentials over a
+plaintext control connection) and `smtp` (sending to a server that never offers
+STARTTLS). `ftp`'s `insecure_tls` is deliberately **not** covered — reachability
+is an operator's decision about the network, while trusting an unverifiable
+certificate is a per-target decision that belongs on the node where a reviewer
+sees it.
+
+Where it is set: `deploy/compose.yml` sets it (a single-box self-hosted bundle is
+the legitimate case); `deploy/k8s/30-runner.yaml` deliberately does not.
 
 **Auth:** every RPC — including Handshake — must carry the token in
 metadata key `shift-token`; the server compares constant-time and returns
@@ -68,7 +132,10 @@ sink (`docs/bench-M2.md`).
   `config_schema` (JSON Schema, draft-07 subset). It is **not on the
   execution path** — the runner never calls it; publisher tooling does, to
   extract the signed *descriptor* (see below). Config stays opaque `bytes`
-  on `Pull`/`Push`; `Describe` only publishes its *shape*.
+  on `Pull`/`Push`; `Describe` only publishes its *shape*. The response
+  carries no `connection_schema` field, which is why `<binary> describe` and
+  not this RPC is authoritative for signing (see "Config schemas & the
+  descriptor").
 
 ## Resumable sources (ADR-0037)
 
@@ -137,11 +204,34 @@ carried, **signed**, to the hub:
    Secret-typed string fields carry `"x-shift-secret": true` so the builder
    offers a secret picker (`{"$secret":"name"}`). Optional — an action with
    no schema falls back to a raw-JSON editor.
+
+   Optionally the author also sets `Connector.ConnectionSchema` (ADR-0034):
+   one schema per connector, describing the settings that identify the
+   **system** being talked to (host, port, credentials, TLS) rather than the
+   verb. One per connector and not per action, because a host is a host whether
+   you are reading or deleting. Those fields are authored once as a named
+   Connection, referenced by many nodes, and **rejected on the node itself**,
+   so an author cannot silently point one node at a different system than its
+   siblings. A connector that declares none keeps every field on the node and
+   its descriptor stays byte-identical to before the field existed.
 2. **Descriptor.** `sdk.BuildDescriptor` + `sdk.CanonicalDescriptor` render
    a deterministic JSON blob (actions sorted by `direction,action`) — the
-   *descriptor*. Two ways to extract it, both identical bytes:
-   `<binary> describe` (a non-serving CLI mode of `sdk.Serve`, no gRPC), or
-   `host.ExtractDescriptor` (spawns + calls the `Describe` RPC).
+   *descriptor*. Two ways to extract it: `<binary> describe` (a non-serving CLI
+   mode of `sdk.Serve`, no gRPC), or `host.ExtractDescriptor` (spawns + calls
+   the `Describe` RPC).
+
+   **They are not equivalent, and `<binary> describe` is the authoritative one
+   for signing.** `describe` writes `CanonicalDescriptor(BuildDescriptor(c))`
+   straight to stdout, so it carries everything the descriptor type holds. The
+   RPC path is limited by the proto: `DescribeResponse` has fields for the
+   identity, the per-action `config_schema` and `ConnectorMeta`, but **no
+   `connection_schema` field at all**, so `sdk/server.go` cannot send one and
+   `host.Describe` cannot read one. A connector that declares a
+   `ConnectionSchema` therefore produces two different descriptors depending on
+   which path extracted it, and only one of them is what the publisher signed.
+   Today no shipped connector sets a connection schema, so the divergence is
+   latent rather than live. Use `-describe` (or `-descriptor` from a
+   `<binary> describe` capture) when signing until the proto field exists.
 3. **Signing.** The publisher hashes the descriptor and folds the digest
    into `consign.Manifest.DescriptorDigest`; `Message()` then renders the
    **v2** signed form (`shift-connector-artifact-v2` + `descriptor-sha256`
@@ -169,7 +259,13 @@ metadata-free one (v1/parity preserved).
 -publisher-key … [-describe | -descriptor <file>] <artifact>` signs (v2 when a
 descriptor is bound) and uploads in one step (`-describe` runs `<artifact>
 describe` to extract the descriptor; the host must match the artifact's
-os/arch). `shift-consign sign` still just prints the digest + signature.
+os/arch).
+
+`shift-consign sign` takes the same `-describe` / `-descriptor` pair and does
+not upload. With neither it prints the digest and the v1 signature, as before.
+With either, it binds the descriptor's SHA-256 into the manifest, signs the
+**v2** message, and prints a third line — `descriptor: sha256:… (N bytes)` —
+so a publisher signing out of band can check the hub stored the same blob.
 
 ## Writing a connector
 
@@ -198,10 +294,16 @@ func main() {
         Sources: map[string]func() sdk.SourceAction{"read": newRead},
         Sinks:   map[string]func() sdk.SinkAction{"write": newWrite},
         Schemas: map[string][]byte{"read": []byte(readSchema)}, // optional (ADR-0018)
+        ConnectionSchema: []byte(connSchema),                   // optional (ADR-0034)
+        Compat:  "compatible",                                  // set at release
     })
     ...
 }
 ```
+
+`Compat` is this version's compatibility class relative to the one before it:
+`"compatible"`, `"behaviour-change"` or `"breaking"` (ADR-0047 §6). Set it when
+you release — the gate below checks it against the diff it claims to describe.
 
 Guidelines (enforced by review, informed by the existing connectors):
 - **Stream, never buffer bodies.** The http connector parses response
@@ -212,9 +314,21 @@ Guidelines (enforced by review, informed by the existing connectors):
 - Config is a JSON document; validate in `Open` and fail there
   (surfaces as `InvalidArgument`).
 - Network-facing connectors need SSRF posture: the http connector refuses
-  loopback/link-local **post-DNS-resolution** unless `allow_local` is set.
-- Secrets arrive inside config today; never log config. (Hub-managed
-  secret references replace inline secrets in M4/M5.)
+  loopback/link-local **post-DNS-resolution** unless `allow_local` is set —
+  and `allow_local` is only honoured when the deployment granted
+  `SHIFT_ALLOW_LOCAL_EGRESS` (call `sdk.RequireLocalEgress` from your config
+  validation; see the environment section above).
+- **Secrets reach you as ordinary config values, already resolved.** An author
+  writes `{"$secret":"name"}` in the flow document (`pkg/flowdoc/secretref.go`);
+  the runner collects those refs, pulls the plaintexts from the hub per task
+  (`hubclient.ResolveSecrets`, ADR-0010) and substitutes them before your
+  `Open` sees the config, so a connector never learns a secret's name and the
+  plaintext is never in the queue or a task read. Mark the field
+  `"x-shift-secret": true` in your action schema so the builder offers the
+  picker. Still never log config: the runner masks resolved values out of error
+  strings and captured samples (`SubmitOpts.SecretValues` feeds the redactor in
+  `runner/internal/service/service.go`), and it can only mask what it knows it
+  gave you — anything you derive, encode or reformat is yours to keep quiet.
 
 ## Testing a connector
 
@@ -267,11 +381,30 @@ enforced at run time, which is why a schema appearing cannot break a flow:
 |---|---|
 | Action removed, or its direction flipped | breaking |
 | Config field removed, retyped, or newly required | breaking |
+| Enum value dropped from a field's list | breaking |
+| Field newly restricted to a fixed set of values | breaking |
 | `x-shift-secret` dropped from a field | breaking |
 | Config schema removed entirely | behaviour-change |
 | Schema present but not an object schema (uncomparable) | behaviour-change |
 | New action; new optional field; field relaxed to optional | compatible |
+| Enum value added to a field's list | compatible |
+| A field's fixed set of values dropped entirely | compatible |
+| `x-shift-secret` newly added to a field | compatible |
 | Config schema added where there was none | compatible |
+
+The enum rules are not a nicety. Dropping a value invalidates every stored
+config that used it, and without the check the connector ships looking
+unchanged, because no field was added or removed. The reverse — a field losing
+its fixed set — costs the studio its dropdown but no running flow, so it is
+compatible and still reported rather than passing silently.
+
+Marking a field secret is compatible in the same spirit: existing configs still
+load, and the change moves a value toward the secret picker rather than away
+from it. Dropping the marker is the breaking direction, because that is how a
+credential ends up typed inline in a flow document.
+
+The same comparison runs over the connection schema (ADR-0034) under the
+location name `connection`, with the identical rules.
 
 Nested properties are walked, so a required field three levels down is caught
 — it breaks a flow exactly as hard as a top-level one.

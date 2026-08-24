@@ -15,6 +15,7 @@ import (
 )
 
 func TestGetSourceStreamsNDJSON(t *testing.T) {
+	allowLocalEgress(t)
 	const n = 5000
 	var gotAuth atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -68,6 +69,7 @@ func TestGetSourceStreamsNDJSON(t *testing.T) {
 // select the JSON reader and stream each element as a record — the shape the
 // line-based NDJSON reader cannot parse.
 func TestGetSourceJSONArray(t *testing.T) {
+	allowLocalEgress(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_, _ = io.WriteString(w, "[\n  {\"id\": 1, \"email\": \"a@x.io\"},\n  {\"id\": 2, \"email\": \"b@x.io\"},\n  {\"id\": 3, \"email\": \"c@x.io\"}\n]")
@@ -122,6 +124,7 @@ func TestGetSourceSSRFGuard(t *testing.T) {
 }
 
 func TestGetSourceHTTPError(t *testing.T) {
+	allowLocalEgress(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "boom", http.StatusBadGateway)
 	}))
@@ -138,6 +141,7 @@ func TestGetSourceHTTPError(t *testing.T) {
 }
 
 func TestPostSink(t *testing.T) {
+	allowLocalEgress(t)
 	var bodies []string
 	var basicUser atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -190,6 +194,7 @@ func TestPostSink(t *testing.T) {
 }
 
 func TestPostSinkErrorStatus(t *testing.T) {
+	allowLocalEgress(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "nope", http.StatusUnprocessableEntity)
 	}))

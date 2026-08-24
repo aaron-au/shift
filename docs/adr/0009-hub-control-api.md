@@ -1,7 +1,9 @@
 # ADR-0009: Hub control API — HTTP/JSON, bearer auth, lease protocol
 
 Date: 2026-07-19
-Status: Accepted
+Status: **Accepted; the runner-realm credential is superseded by ADR-0044
+(mutual TLS) and the authorization half by ADR-0054.** The two realms, the
+long-poll lease model and reap-at-claim are unchanged.
 
 ## Context
 

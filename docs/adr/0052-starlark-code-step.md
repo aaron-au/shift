@@ -2,12 +2,18 @@
 
 Date: 2026-08-09
 
-Status: **Accepted; building now.** Implements ADR-0017 tier 1 and resolves the
-runtime choice that ADR-0017 explicitly deferred to build time. Amends
+Status: **BUILT (2026-08-09, `3bb3d5f`).** The step is
+`runner/internal/starlarkop` — fuel-metered, no I/O, no `load()`, values
+adapted over `record.Value` rather than materialised, exact decimal arithmetic
+in-script, script errors redacted from hub-visible reports, and refused unless
+`SHIFT_ALLOW_CODE_STEPS=1`. Implements ADR-0017 tier 1 and resolves the runtime
+choice that ADR-0017 explicitly deferred to build time. Amends
 ADR-0001's transform-runtime clause by the mechanism ADR-0017 anticipated:
 user transforms run in-process under `go.starlark.net`, **not** under wazero,
 until a deployment needs mutual-untrust isolation. Extends ADR-0015 (capability
 policy) with a deployment-level gate.
+
+Originally: **Accepted; building now.**
 
 ## Context
 

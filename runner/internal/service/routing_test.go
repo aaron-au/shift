@@ -53,18 +53,24 @@ func coerceFailFlow(handler bool) *flow.Document {
 	return &flow.Document{Name: "err-flow", Start: "in", Steps: steps}
 }
 
-// TestErrorRoutingAndRedaction proves the whole outcome-edge path: a mid-
+// TestErrorRoutingCarriesNoPayload proves the whole outcome-edge path: a mid-
 // pipeline step failure routes to its onFailure handler, the task ends
-// failed-but-handled, and any resolved secret value is redacted from the
-// error text (the coerce error embeds the failing record's name).
-func TestErrorRoutingAndRedaction(t *testing.T) {
+// failed-but-handled, and the error text carries the failing step id but not
+// the record that failed.
+//
+// It used to assert the REDACTION of that record's name (marked as a secret,
+// expected to come back as ***). That vehicle is gone: a coerce error no
+// longer embeds the value at all (TC-036), which is the stronger property and
+// the one asserted here — redaction masks a known list of secrets, while
+// payload is unknown by definition, so only the engine rule protects it. The
+// redactor keeps its own test in builtin_test.go against a config-borne
+// secret, which is where secrets actually appear.
+func TestErrorRoutingCarriesNoPayload(t *testing.T) {
 	if testing.Short() || coverageRun() {
 		t.Skip("spawns connector subprocesses")
 	}
 	svc := newTestService(t, Options{})
-	// "customer-000000" is the first record's name; mark it secret so we can
-	// assert it is masked out of the error the failing coerce produces.
-	id, err := svc.SubmitWith(coerceFailFlow(true), SubmitOpts{SecretValues: []string{"customer-000000"}})
+	id, err := svc.SubmitWith(coerceFailFlow(true), SubmitOpts{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,15 +81,19 @@ func TestErrorRoutingAndRedaction(t *testing.T) {
 	if !tk.Handled || tk.HandlerStep != "dead" {
 		t.Fatalf("handler not recorded: handled=%v step=%q", tk.Handled, tk.HandlerStep)
 	}
+	// "customer-000000" is the first record's name — the value the failing
+	// coerce rejected. The task record travels to the hub, which stores it
+	// durably and holds no payload (ADR-0016).
 	if strings.Contains(tk.Error, "customer-000000") {
-		t.Fatalf("secret leaked into error: %q", tk.Error)
-	}
-	if !strings.Contains(tk.Error, "***") {
-		t.Fatalf("error not redacted: %q", tk.Error)
+		t.Fatalf("payload reached the task error: %q", tk.Error)
 	}
 	// The failing step is attributed by id (OpError → step id).
 	if !strings.Contains(tk.Error, "bad") {
 		t.Fatalf("error missing failing step id: %q", tk.Error)
+	}
+	// And the field, so the error still locates the rule that rejected it.
+	if !strings.Contains(tk.Error, "name") {
+		t.Fatalf("error missing the field that failed: %q", tk.Error)
 	}
 }
 

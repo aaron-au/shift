@@ -437,14 +437,16 @@ func TestResolveSecrets(t *testing.T) {
 	var gotNames struct {
 		Names []string `json:"names"`
 	}
+	var gotGrant string
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/secrets/resolve", func(w http.ResponseWriter, r *http.Request) {
+		gotGrant = r.Header.Get("X-Shift-Task-Grant")
 		_ = json.NewDecoder(r.Body).Decode(&gotNames)
 		_ = json.NewEncoder(w).Encode(map[string]any{"secrets": map[string]string{"api_key": "s3cr3t"}})
 	})
 	c := newClient(t, mux)
 
-	vals, err := c.ResolveSecrets(t.Context(), []string{"api_key"})
+	vals, err := c.ResolveSecrets(t.Context(), TaskGrant{ID: "g1", Token: "t1"}, []string{"api_key"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -453,6 +455,135 @@ func TestResolveSecrets(t *testing.T) {
 	}
 	if len(gotNames.Names) != 1 || gotNames.Names[0] != "api_key" {
 		t.Fatalf("names sent = %+v", gotNames.Names)
+	}
+	// Without the header the hub answers 403 (ADR-0055 §2), so a client that
+	// silently dropped it would take every secret-using flow down.
+	if gotGrant != "g1.t1" {
+		t.Fatalf("grant header = %q, want %q", gotGrant, "g1.t1")
+	}
+}
+
+// The non-queue capability request (ADR-0055 §3). The runner-direct paths —
+// webhook, execute, run, gateway ingress — hold no lease, so this pair of
+// calls is the only way they resolve anything at all.
+func TestOpenExecutionIntentThenRequestTaskGrant(t *testing.T) {
+	var opened struct {
+		ID       string `json:"id"`
+		FlowName string `json:"flow_name"`
+	}
+	var got struct {
+		ExecutionID string   `json:"execution_id"`
+		FlowName    string   `json:"flow_name"`
+		SecretNames []string `json:"secret_names"`
+		Connections []string `json:"connection_names"`
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/executions/intent", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&opened)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(ExecutionIntent{ID: opened.ID, FlowName: "hooked", FlowVersion: 3})
+	})
+	mux.HandleFunc("POST /api/v1/task-grants", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(TaskGrant{ID: "g9", Token: "t9"})
+	})
+	c := newClient(t, mux)
+
+	in, err := c.OpenExecutionIntent(t.Context(), "inv-1", "hooked")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opened.ID != "inv-1" || opened.FlowName != "hooked" {
+		t.Fatalf("intent request sent = %+v", opened)
+	}
+	g, err := c.RequestTaskGrant(t.Context(), in, []string{"prod-sftp"}, []string{"api_key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.ID != "g9" || g.Token != "t9" {
+		t.Fatalf("grant = %+v", g)
+	}
+	// The grant request carries the INTENT, never a flow name: a flow name here
+	// would be the runner authorizing itself, which is the hole ADR-0055 §3
+	// closed. A client that started sending one again would fail this.
+	if got.ExecutionID != "inv-1" || got.FlowName != "" ||
+		len(got.SecretNames) != 1 || got.SecretNames[0] != "api_key" ||
+		len(got.Connections) != 1 || got.Connections[0] != "prod-sftp" {
+		t.Fatalf("request sent = %+v", got)
+	}
+}
+
+// A refused intent must surface as an error before any capability exists —
+// never as a zero intent that then asks for a grant against nothing.
+func TestOpenExecutionIntentRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		h    http.HandlerFunc
+	}{
+		{"not assigned", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":"flow_not_assigned","message":"not assigned"}}`))
+		}},
+		{"malformed", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":`))
+		}},
+		{"empty intent", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{}`))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /api/v1/executions/intent", tc.h)
+			c := newClient(t, mux)
+			in, err := c.OpenExecutionIntent(t.Context(), "inv-1", "hooked")
+			if err == nil {
+				t.Fatalf("intent = %+v, want an error", in)
+			}
+			if !strings.Contains(err.Error(), "hooked") {
+				t.Fatalf("err = %v, want it to name the flow", err)
+			}
+		})
+	}
+}
+
+func TestRequestTaskGrantRefusals(t *testing.T) {
+	// A refusal must surface as an error, never as a zero grant that then
+	// resolves nothing and reports a confusing 403 one call later.
+	for _, tc := range []struct {
+		name string
+		h    http.HandlerFunc
+	}{
+		{"forbidden", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":"reference_not_in_flow","message":"no stored version"}}`))
+		}},
+		{"malformed", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":`))
+		}},
+		// A 201 carrying an empty grant is the subtle one: the request
+		// "succeeded" and the capability is unusable.
+		{"empty grant", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{}`))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("POST /api/v1/task-grants", tc.h)
+			c := newClient(t, mux)
+			g, err := c.RequestTaskGrant(t.Context(),
+				ExecutionIntent{ID: "inv-1", FlowName: "hooked"}, nil, []string{"api_key"})
+			if err == nil {
+				t.Fatalf("grant = %+v, want an error", g)
+			}
+			if !strings.Contains(err.Error(), "hooked") {
+				t.Fatalf("err = %v, want it to name the flow", err)
+			}
+		})
 	}
 }
 
@@ -464,7 +595,7 @@ func TestResolveSecretsErrorAndMalformed(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":"bad token"}`))
 		})
 		c := newClient(t, mux)
-		if _, err := c.ResolveSecrets(t.Context(), []string{"a"}); err == nil || !strings.Contains(err.Error(), "401") {
+		if _, err := c.ResolveSecrets(t.Context(), TaskGrant{ID: "g", Token: "t"}, []string{"a"}); err == nil || !strings.Contains(err.Error(), "401") {
 			t.Fatalf("err = %v, want 401", err)
 		}
 	})
@@ -474,7 +605,7 @@ func TestResolveSecretsErrorAndMalformed(t *testing.T) {
 			_, _ = w.Write([]byte(`{"secrets":`))
 		})
 		c := newClient(t, mux)
-		if _, err := c.ResolveSecrets(t.Context(), []string{"a"}); err == nil {
+		if _, err := c.ResolveSecrets(t.Context(), TaskGrant{ID: "g", Token: "t"}, []string{"a"}); err == nil {
 			t.Fatal("malformed secrets accepted")
 		}
 	})

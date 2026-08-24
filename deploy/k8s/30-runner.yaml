@@ -83,6 +83,22 @@ spec:
             # the shared bootstrap one that several pods mount.
             - name: SHIFT_RUNNER_IDENTITY_DIR
               value: /var/lib/shift/identity
+            # DELIBERATELY ABSENT: SHIFT_ALLOW_LOCAL_EGRESS.
+            #
+            # It is the deployment's grant for a connector to reach local or
+            # internal addresses; without it, a flow document setting
+            # `allow_local` is refused when it is configured. In a cluster the
+            # runner's neighbours are the Kubernetes API, every other pod and
+            # 169.254.169.254 — so a flow author being able to switch the
+            # connector network guard off would be an author granting themselves
+            # the cluster. Unset is the correct posture here, and it is what the
+            # deny-all NetworkPolicy in 10-netpol.yaml already says in the other
+            # direction.
+            #
+            # A genuinely internal target (an on-prem database reachable only
+            # from this cluster) is the case where an operator adds it — with
+            # `value: "1"` — after deciding that the runner's whole internal
+            # neighbourhood is acceptable to expose to flow authors.
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

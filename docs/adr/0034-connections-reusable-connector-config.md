@@ -2,12 +2,11 @@
 
 Date: 2026-08-03
 
-Status: **Implemented, less the studio picker.** Model layer
+Status: **Implemented (2026-08-07).** Model layer
 (`pkg/flowdoc/connectionconfig.go`, #50), hub store + CRUD API + deploy-time
 reference checks (#52), runner merge-then-resolve (`runner/internal/bind`,
-#58). Remaining: the studio connection picker — a dropdown on the node, the
-connection name on the node body, and the config form filtered to operation
-fields only.
+#58), and the studio connection picker (`connectionPicker` in
+`hub/internal/api/ui.html`, #82) — which was the last piece outstanding.
 
 ## Context
 

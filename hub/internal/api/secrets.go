@@ -130,6 +130,10 @@ func (a *api) checkSecretRefs(r *http.Request, doc *flowdoc.Document) error {
 
 // resolveSecrets is the runner realm's decrypt path. Every resolved
 // name is audited; errors carry names only.
+//
+// It requires a task grant (ADR-0055). A valid runner credential says WHO is
+// asking; the grant says what that runner's current work references. Without
+// the second, a stolen credential read every secret in the tenant.
 func (a *api) resolveSecrets(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Names []string `json:"names"`
@@ -142,13 +146,26 @@ func (a *api) resolveSecrets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("names must list 1-100 secrets"))
 		return
 	}
-	values, err := a.opts.Secrets.Resolve(r.Context(), req.Names)
-	if missing, ok := errors.AsType[*secrets.MissingError](err); ok {
-		writeErr(w, http.StatusNotFound, missing)
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, errors.New("secret resolution failed"))
+	// Verify, decrypt, and only then spend the grant (ADR-0055 §2). A secret
+	// deleted between issue and resolve, or a KEK provider having a bad
+	// minute, leaves the capability unspent and the runner free to retry —
+	// the previous order burned its one use on a request that returned
+	// nothing.
+	var values map[string]string
+	_, ok := a.resolveUnderGrant(w, r, req.Names, nil, func(g *store.GrantedResolve) error {
+		var err error
+		values, err = a.opts.Secrets.Resolve(r.Context(), g.SecretNames)
+		if missing, ok := errors.AsType[*secrets.MissingError](err); ok {
+			writeErr(w, http.StatusNotFound, missing)
+			return errHandled
+		}
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, errors.New("secret resolution failed"))
+			return errHandled
+		}
+		return nil
+	})
+	if !ok {
 		return
 	}
 	for _, name := range req.Names {

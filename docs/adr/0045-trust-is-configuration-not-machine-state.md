@@ -122,7 +122,9 @@ but it stops being the path of least resistance:
 
 - one spelling across all connectors (`tls.insecureSkipVerify`),
 - refused entirely unless the deployment opts in
-  (`SHIFT_ALLOW_INSECURE_TLS=1`), so a cloud tenant cannot reach for it,
+  (`SHIFT_ALLOW_INSECURE_TLS=1`), so a cloud tenant cannot reach for it —
+  **not implemented: no Go code reads that variable, so the gate does not exist
+  yet and setting it does nothing**,
 - surfaced as a **design-time warning** through the ADR-0042 §7 review registry
   — "this connection does not verify the server it sends your data to" — on the
   deploy and publish responses, where somebody will read it.

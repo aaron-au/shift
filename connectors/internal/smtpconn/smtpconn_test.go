@@ -122,6 +122,7 @@ func oneRecord(fields map[string]string) *record.Batch {
 }
 
 func TestSendDeliversMessage(t *testing.T) {
+	allowLocalEgress(t)
 	if testing.Short() {
 		t.Skip("binds a TCP port; skipped under -short")
 	}
@@ -176,6 +177,7 @@ func TestSendDeliversMessage(t *testing.T) {
 }
 
 func TestSendRendersRecordWhenNoTemplate(t *testing.T) {
+	allowLocalEgress(t)
 	if testing.Short() {
 		t.Skip("binds a TCP port; skipped under -short")
 	}
@@ -208,7 +210,7 @@ func TestBuildMessageHeadersAndInjectionDefense(t *testing.T) {
 	now := time.Date(2026, 7, 25, 12, 0, 0, 0, time.UTC)
 	// A subject carrying CRLF must not inject a header.
 	msg := buildMessage("ops@example.com", []string{"a@example.com"}, nil,
-		"Alert\r\nBcc: attacker@evil.com", "hello\nworld", now)
+		"Alert\r\nBcc: attacker@evil.com", "hello\nworld", messageID("ops@example.com"), now)
 	parsed, err := mail.ReadMessage(strings.NewReader(string(msg)))
 	if err != nil {
 		t.Fatalf("parse: %v", err)

@@ -63,6 +63,11 @@ type LaunchOptions struct {
 	HandshakeTimeout time.Duration
 	// Stderr receives the connector's stderr (default: inherited).
 	Stderr *os.File
+	// Env passes variables to the connector EXPLICITLY, on top of the
+	// allowlisted environment (see env.go). Use it where a value has to reach
+	// a connector: the child inherits nothing that is not allowlisted, so
+	// setting a variable on the runner and hoping it arrives does not work.
+	Env map[string]string
 }
 
 // Launch spawns the connector binary, waits for its socket to serve, and
@@ -92,10 +97,9 @@ func Launch(ctx context.Context, binary string, opts LaunchOptions) (*Process, e
 	// The binary path is chosen by the runner from its connector store —
 	// spawning it is this package's purpose.
 	cmd := exec.CommandContext(ctx, binary) //nolint:gosec // G204: launching connector binaries is the point of this package; callers vet paths (operator Dir or Ed25519-verified via runner connstore)
-	cmd.Env = append(os.Environ(),
-		sdk.EnvSocket+"="+socket,
-		sdk.EnvToken+"="+token,
-	)
+	// An ALLOWLIST, not the runner's environment: a connector is out-of-process
+	// and signed, which says who published it, not what it may read (env.go).
+	cmd.Env = spawnEnv(socket, token, opts.Env)
 	if opts.Stderr != nil {
 		cmd.Stderr = opts.Stderr
 	} else {
@@ -305,6 +309,12 @@ func (p *Process) Describe(ctx context.Context) (sdk.Descriptor, error) {
 			DocsURL:     m.GetDocsUrl(),
 		}
 	}
+	// Read back everything the server sends. This descriptor is hashed and
+	// signed by publisher tooling, so a field the server carries and this
+	// reader skips is the same defect from the other end.
+	if cs := resp.GetConnectionSchema(); len(cs) > 0 {
+		d.ConnectionSchema = cs
+	}
 	return d, nil
 }
 
@@ -313,7 +323,14 @@ func (p *Process) Describe(ctx context.Context) (sdk.Descriptor, error) {
 // per ADR-0018) alongside the parsed descriptor. Used by publisher
 // tooling; it fully launches and closes the connector.
 func ExtractDescriptor(ctx context.Context, binary string) ([]byte, sdk.Descriptor, error) {
-	p, err := Launch(ctx, binary, LaunchOptions{})
+	return ExtractDescriptorWith(ctx, binary, LaunchOptions{})
+}
+
+// ExtractDescriptorWith is ExtractDescriptor with spawn options — needed
+// because the child inherits only an allowlisted environment (env.go), so a
+// caller with a variable to hand the connector must pass it explicitly.
+func ExtractDescriptorWith(ctx context.Context, binary string, opts LaunchOptions) ([]byte, sdk.Descriptor, error) {
+	p, err := Launch(ctx, binary, opts)
 	if err != nil {
 		return nil, sdk.Descriptor{}, err
 	}

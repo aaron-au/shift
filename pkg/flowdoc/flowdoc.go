@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/aaron-au/shift/engine/record"
+	"github.com/aaron-au/shift/engine/schema"
 )
 
 // Document is one executable flow definition. Two authoring forms lower
@@ -142,6 +143,21 @@ type Step struct {
 	JoinType string   `json:"joinType,omitempty"`
 	Build    string   `json:"build,omitempty"`
 	As       string   `json:"as,omitempty"`
+
+	// verify → Schema (the pinned JSON Schema) + Valid and Invalid (ADR-0053).
+	// A verify node is a router with two arms whose predicate is the schema, so
+	// it adds no execution concept: fan-out already partitions, and the arms
+	// conserve records exactly as a router's do.
+	//
+	// Schema is AUTHOR-OWNED and pinned here rather than fetched from the
+	// source at run time. A schema supplied by the supplier cannot detect that
+	// supplier changing: their change would move the expectation with it, the
+	// flow would keep passing, and the data would silently change shape — the
+	// event verification exists to catch. Connector-declared schemas (ADR-0018)
+	// seed the editor; the pin is the baseline (ADR-0053 §3).
+	Schema  json.RawMessage `json:"schema,omitempty"`
+	Valid   string          `json:"valid,omitempty"`
+	Invalid string          `json:"invalid,omitempty"`
 }
 
 // Route is one ordered branch of a router node: a filter predicate (reusing
@@ -261,11 +277,17 @@ func isTransformType(t string) bool {
 // These are not connectors and not record transforms; they route the stream.
 func isStructuralType(t string) bool {
 	switch t {
-	case "tee", "router", "merge":
+	case "tee", "router", "merge", VerifyType:
 		return true
 	}
 	return false
 }
+
+// VerifyType is the record-verification node (ADR-0053): a router whose
+// predicate is a schema, partitioning records into a valid and an invalid arm.
+// It is structural rather than a transform because it changes where a record
+// GOES, not what it contains.
+const VerifyType = "verify"
 
 // usesDAG reports whether the step engages the v3 multi-path model — either
 // it is a structural node, or it carries branch/route/input fan-out fields on
@@ -273,6 +295,17 @@ func isStructuralType(t string) bool {
 // through the DAG plan.
 func (s *Step) usesDAG() bool {
 	return isStructuralType(s.Type) || len(s.Branches) > 0 || len(s.Routes) > 0 || len(s.Inputs) > 0
+}
+
+// VerifySchema compiles the node's pinned schema. It is called at PLAN BUILD,
+// never per record (ADR-0053 §5): a schema that failed to compile and was
+// treated as "nothing matches" would route 100% of traffic to the reject arm
+// and look exactly like a supplier outage.
+func (s *Step) VerifySchema() (*schema.Schema, error) {
+	if s.Type != VerifyType {
+		return nil, fmt.Errorf("step %q is not a verify node", s.ID)
+	}
+	return schema.Compile(s.Schema)
 }
 
 func isReservedType(t string) bool {
@@ -316,8 +349,12 @@ type Op struct {
 	Type string `json:"type"` // filter | project | coerce | flatten | aggregate
 
 	// filter
-	Path  string          `json:"path,omitempty"`
-	Cmp   string          `json:"op,omitempty"` // eq | ne | gt | gte | lt | lte | exists
+	Path string `json:"path,omitempty"`
+	// Cmp: eq | ne | gt | gte | lt | lte | contains | startsWith | endsWith |
+	// exists. The three string operators require a string literal, and
+	// `exists` takes no value at all — see validatePredicate, which is shared
+	// with router routes.
+	Cmp   string          `json:"op,omitempty"`
 	Value json.RawMessage `json:"value,omitempty"`
 
 	// project

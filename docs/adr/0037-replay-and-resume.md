@@ -2,7 +2,22 @@
 
 Date: 2026-08-04
 
-Status: **Designed**
+Status: **Partially implemented.** §2 (resume) is built and shipped
+2026-08-05 (#66): the cursor lives on the hub task row (migration
+`0012_task_checkpoint.sql`, pinned to the producing connector and version),
+travels back out with the lease, is advanced by sink-confirmed heartbeats
+(`runner/internal/leaseloop`) and reapplied by `runner/internal/flow/resume.go`.
+Resumable sources exist for `dbconn`, `fsconn` and `amqpconn`. The
+runner-agnostic property of §5 falls out of that: no runner-local state, and a
+connector-version mismatch refuses the cursor and replays from the start.
+
+§3 (replay) and §5a–§5d are **not built** — no archive-as-connection, no
+per-execution content key, no crypto-shredding retention policy, and no replay
+endpoint. That ordering follows §1's ladder, which prefers the rungs that store
+nothing: replay is the rung reached for last, and it is the only one that puts
+payload in storage.
+
+Originally: **Designed.**
 
 ## Context
 

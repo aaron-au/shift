@@ -109,6 +109,13 @@ type Claims struct {
 	Issuer        string        // defaults to the IdP's own issuer
 	Audience      string        // defaults to the IdP's client ID
 	TTL           time.Duration // defaults to an hour; negative = already expired
+
+	// Groups populates the claim named by GroupsClaim (default "groups"),
+	// for the group-mapped access grants of ADR-0054.
+	Groups []string
+	// GroupsClaim overrides where Groups is written, so a test can prove the
+	// configurable claim name is actually honoured.
+	GroupsClaim string
 }
 
 // Mint signs an ID token for the given claims.
@@ -124,7 +131,7 @@ func (i *IdP) Mint(t *testing.T, c Claims) string {
 		c.TTL = time.Hour
 	}
 	now := time.Now()
-	payload, err := json.Marshal(map[string]any{
+	claims := map[string]any{
 		"iss":            c.Issuer,
 		"sub":            c.Subject,
 		"aud":            c.Audience,
@@ -133,7 +140,55 @@ func (i *IdP) Mint(t *testing.T, c Claims) string {
 		"email":          c.Email,
 		"email_verified": c.EmailVerified,
 		"name":           c.Name,
-	})
+	}
+	if len(c.Groups) > 0 {
+		name := c.GroupsClaim
+		if name == "" {
+			name = "groups"
+		}
+		claims[name] = c.Groups
+	}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := jose.NewSigner(
+		jose.SigningKey{Algorithm: jose.RS256, Key: i.key},
+		(&jose.SignerOptions{}).WithHeader("kid", "test-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	jws, err := signer.Sign(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := jws.CompactSerialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// MintRawClaims signs an arbitrary claim set, bypassing the Claims struct.
+//
+// It exists for the shapes a real IdP emits that a Go struct cannot express:
+// a groups claim that is a bare string, a number, an object, or a namespaced
+// name. Those are the inputs the verifier has to survive without rejecting the
+// login, and a typed helper would quietly make them unrepresentable — which is
+// how they end up untested.
+//
+// The caller supplies every claim including iss/aud; exp and iat default to a
+// valid hour if absent.
+func (i *IdP) MintRawClaims(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	now := time.Now()
+	if _, ok := claims["exp"]; !ok {
+		claims["exp"] = now.Add(time.Hour).Unix()
+	}
+	if _, ok := claims["iat"]; !ok {
+		claims["iat"] = now.Unix()
+	}
+	payload, err := json.Marshal(claims)
 	if err != nil {
 		t.Fatal(err)
 	}
