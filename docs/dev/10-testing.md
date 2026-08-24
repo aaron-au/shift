@@ -336,15 +336,20 @@ ones already answered carry their register row so they are not re-litigated.
 - [ ] **Migrations against a populated database** (TC-007b, open) — `Store.Migrate`
       has only ever run on an empty schema. Also: are released migration files
       immutable?
-- [ ] **Metric-name conformance** (TC-002, open) — mirror `shiftlog`'s AST
-      vocabulary test. A rename silently breaks dashboards; alert on `event` and
-      metric names, never on `msg`.
 - [ ] **Clock and timezone** — UTC crons, DST transitions, the "Postgres `now()`
       is the only clock" rule. Does a schedule fire once across a DST boundary?
 - [ ] **Idempotency under concurrency** — two runners racing the same key; the
       key stable across re-dispatch (TC-010 ✅) *and* under contention.
 - [ ] **Certificate rotation and expiry** — mTLS control plane: what happens at
       renewal, and at expiry mid-lease?
+- [x] **Metric-name conformance** — TC-002 ✅, and the layering is the reusable
+      part. The scrape is the authority, because reading the source cannot prove
+      what is actually exported. Both telemetry packages build the real handler,
+      collect once, and assert the exposed set EQUALS a pinned one.
+      `pkg/shiftlog/metrics_conformance_test.go` then covers what no single
+      module can see, such as a third component that starts registering metrics.
+      Closed 2026-08-09, though the register row said open until 2026-08-23,
+      which is its own small lesson about a register nobody prunes.
 - [x] Error envelope on every surface — TC-012 ✅, TC-030 ✅
 - [x] Store-failure error arms — TC-008 ✅
 
@@ -364,8 +369,26 @@ ones already answered carry their register row so they are not re-litigated.
       forwards verbatim. The residual: is there a shape (length cap plus a
       sampler-side `detail` channel) that keeps a partner's diagnosis without
       putting it in the control plane?
-- [ ] **Authorisation, once RBAC lands (issue #16)** — every route, every role,
-      including the negative cases. The route sweep is the mechanism.
+- [x] **Authorisation** — TC-044 ✅, TC-045 ✅. ADR-0054 landed on 2026-08-23 and
+      closed issue #16 for the control plane. The route sweep is still the
+      mechanism, so the coverage is 15 role × route cases and most of them are
+      refusals. The load-bearing assertion in
+      `TestUngrantedIdentityGetsNothing` is that an ungranted token leaves **no
+      user row**, because provisioning-then-refusing is the shape the naive fix
+      takes and a status-code-only test passes it.
+- [x] **What a runner credential alone can decrypt** — TC-050 to TC-055 and
+      TC-057 to TC-063 ✅, TC-056 ❌ retracted the day it was written. Under
+      ADR-0055 a lease issues a grant covering the task's transitive references,
+      bound to that runner, single-use, dead when the lease is. A non-queue
+      execution first declares an intent the hub authorizes against a published
+      version it picks itself. Every theft test asserts the owner's single
+      use SURVIVES the refusal, because a check that refuses the thief and
+      spends the grant turns interception into a denial of service that a
+      403-only test calls a pass. `TestAFailedResolveLeavesTheGrantUnspent`
+      deletes a real connection rather than mocking the failure. And read the
+      TC-056 retraction before writing the next security row: the invariant was
+      true, tested, and about the wrong noun, which is worse than an open row
+      because nobody re-reads it.
 - [x] Path/name handling from remote listings — TC-023 ✅
 - [x] SSRF guards on outbound connectors — `pkg/httpsec`, per-connector dial
       guards, and the guard's own escape hatch: `allow_local` is a request in the

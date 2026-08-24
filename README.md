@@ -23,9 +23,13 @@ minute. Milestones M0 through M7 are closed with their exit criteria met and
 proven by tests ([PLAN.md](PLAN.md)). Twelve connectors ship. Coverage is 87.2%
 overall against a per-package floor gate.
 
-What it is not yet is *authorized*. **The hub is open access today.** Any
-identity your IdP accepts is provisioned as a full administrator on first login.
-Read [what is not safe for production](#what-is-not-safe-for-production) before
+Authorization landed on 2026-08-23. The hub no longer admits an identity just
+because your IdP signed its token, and a runner credential no longer resolves
+the whole tenant's secrets
+([ADR-0054](docs/adr/0054-hub-authorization.md),
+[ADR-0055](docs/adr/0055-task-scoped-secret-capability.md)). Plenty is still
+missing, starting with a release process and a connector sandbox. Read
+[what is not safe for production](#what-is-not-safe-for-production) before
 pointing this at anything real. That section is the honest one, and it is not
 short.
 
@@ -118,6 +122,20 @@ connector registry, an HA scheduler that fires exactly once per tick under
 contention, audit log, Prometheus metrics, usage metering, rate limiting, and an
 embedded studio.
 
+**Hub authorization** ([ADR-0054](docs/adr/0054-hub-authorization.md)). A
+verified identity gets in only if an `identity_grants` row matches its subject,
+its verified email or an IdP group. Nothing matches means no access and no user
+row, so a broadly scoped IdP is not a signup form. Each route requires one
+permission from `hub/internal/perm` rather than a role, which is how
+`flows:write` stops being `flows:publish`.
+
+**Task-scoped secret capability**
+([ADR-0055](docs/adr/0055-task-scoped-secret-capability.md)). Leasing a task
+mints a grant in the same transaction, covering that task's references and the
+ones its connections fold in. The grant names the runner, spends once, and dies
+with the lease. Executions that skip the queue declare an intent first, which
+the hub authorizes against a published version it picks itself.
+
 **Studio.** A canvas flow builder in a windowed shell, vanilla JS with no build
 step. Config forms are generated from connector-declared JSON Schemas that
 travel inside the signed manifest, so the builder needs no runner online
@@ -196,11 +214,9 @@ benchmark records 503s under sustained overload, which is the design working
 
 | Item | State |
 |---|---|
-| Hub authorization: permissions, membership, the end of JIT admin | [ADR-0054](docs/adr/0054-hub-authorization.md) accepted, build in progress |
-| Task-scoped secret capability for runners | [ADR-0055](docs/adr/0055-task-scoped-secret-capability.md) accepted, build in progress |
-| `allow_local` as a deployment-owned capability instead of a flow-document boolean | In progress |
 | Gateway adoption and hub config push | The code is in the tree (`hub/internal/gwsync`, `hub/internal/gwpush`, `gateway/internal/adopt`) and runs in `deploy/k8s`. [ADR-0049](docs/adr/0049-gateway-adoption.md) still reads "build pending" and is stale. Hub-generated install material is genuinely not built: gateway records and install tokens are hand-copied |
 | Connections, reusable connector configuration | [ADR-0034](docs/adr/0034-connections-reusable-connector-config.md) implemented apart from the studio picker |
+| Authoring a `verify` node in the studio | The node itself runs end to end ([ADR-0053](docs/adr/0053-record-verification.md)), but the builder palette has no `verify`, so today the node is written into the flow document by hand. It wants a schema editor and a "seed from this connector's declared schema" action |
 | Flow error model | [ADR-0031](docs/adr/0031-flow-error-model.md), partially implemented |
 | Execution observability | [ADR-0039](docs/adr/0039-execution-observability.md), partially implemented |
 | Studio visual polish: light theme, window snapping, help text | Deliberately deferred. The studio is dark-only |
@@ -247,41 +263,37 @@ rather than a rediscovery.
 Read this before deploying. The full version, with assets, adversaries and a gap
 table, is [docs/security/threat-model.md](docs/security/threat-model.md).
 
-**The hub is effectively open access.** Real RBAC is deferred, tracked as issue
-#16. `users.role` is declared `TEXT NOT NULL DEFAULT 'admin'` in migration
-`0002_oidc_secrets.sql`, and the hub provisions a user row on first sight of a
-token the configured IdP signed. Every identity your IdP will accept therefore
-becomes a full hub administrator, with no invitation and no allowlist. Point the
-hub at an organization-wide tenant and it is a public admin signup form. Admin
-is also undivided across 63 routes, so reading the flow list and rotating the
-KEK are the same permission, and no route exists that changes a user's role.
-[ADR-0054](docs/adr/0054-hub-authorization.md) fixes all three and is being
-built. Until it lands, the only real control is your IdP: restrict the
-application to a named group or a hosted domain there, and treat hub access as
-root.
-
-**A runner credential resolves every secret in the account.** The resolve
-endpoints accept caller-supplied names bound to an account and a valid runner
-credential, and to nothing else. One compromised runner reads the whole tenant
-in a handful of requests. The audit log records the extraction; it does not
-bound it. [ADR-0055](docs/adr/0055-task-scoped-secret-capability.md) is being
-built.
-
-**`allow_local` is controlled by the flow author, not the operator.** Setting it
-disables the SSRF and network guard on every connector that dials out. On
-`sftp` it also disables SSH host-key verification, which turns a public-internet
-transfer into something anyone in path can intercept. On `smtp` it permits
-sending without STARTTLS; on `ftp` it permits credentials over plaintext. It is
-being converted to a deployment-owned capability.
+**Anyone who can deploy a flow can read any secret in the account.** A
+`developer` holds `flows:write` and `exec:run`, and the queue accepts an
+explicit draft version for smoke-testing, so that role can write a flow naming
+any secret, run it, and send the value to a destination of its choosing. The
+runner-side capability does not help here, because the hub genuinely did assign
+that work. Grant `flows:write` to people you would trust with the secrets in
+that account.
 
 **`starlark` code steps bound blast radius, not authority.** They are off unless
 you set `SHIFT_ALLOW_CODE_STEPS=1`. The sandbox is real (fuel-metered, no I/O,
-no `load()`, deterministic) but the hub is still open access, so anyone who can
-log in can author one.
+no `load()`, deterministic), but who may author one is a `flows:write` question,
+and the sandbox still assumes the author is not trusted.
+
+**Granting `SHIFT_ALLOW_LOCAL_EGRESS` re-opens the internal network** to every
+flow in the deployment: loopback services, the pod network, the Kubernetes API,
+cloud metadata. It exists because a self-hosted runner legitimately needs it.
+It is deliberately an operator's decision and not a flow author's, which is the
+whole change, but the reach it grants is the same reach the guard was refusing.
+
+**The first administrator is a token.** `SHIFT_HUB_BOOTSTRAP_ADMIN` writes the
+first grant and then does nothing on every later boot, so it is safe to leave in
+a manifest. `SHIFT_HUB_ADMIN_TOKEN` is not: it is a full administrator for as
+long as it is set, whatever the grants say. Unset it once OIDC login works. The
+hub warns at startup when it finds the break-glass token and OIDC both
+configured.
 
 **The runner control API is unauthenticated when `SHIFT_RUNNER_USERS` is
-unset**, on any bind address. A non-loopback bind logs a warning and starts
-anyway. Set it, or bind loopback, or both.
+unset**, and that is now confined to loopback. `runnerd` refuses to start on any
+other address without a user list, so the surface cannot be both open and
+reachable. On loopback it is still open to anything sharing the host, including
+another container on the same network namespace.
 
 **`deploy/compose.yml` and `deploy/k8s/` are demos, not deployments.** They ship
 hard-coded dev credentials: `SHIFT_HUB_ADMIN_TOKEN=bundle-admin-token-dev-only`,
@@ -310,10 +322,11 @@ the variable unset.
 | Control | Default | Variable | What changing it costs |
 |---|---|---|---|
 | Connector signature verification | Registry artifacts are always Ed25519-verified fail-closed, **but an unsigned binary in a local directory is also accepted** | `SHIFT_REQUIRE_SIGNED=1` removes the local-directory path entirely | Left unset, any binary an operator drops in the connector directory runs unverified. Requires `-hub`. Only the literal `1` works; `true` silently does nothing |
-| Code steps | Off, fail-closed | `SHIFT_ALLOW_CODE_STEPS=1` | Flow authors can run Starlark on the runner. Sandboxed, but the hub is open access |
-| Runner control API auth | **Open**, on any address | `SHIFT_RUNNER_USERS="user:bcrypt-hash:role;..."`, roles `admin`, `operator`, `viewer` | Unset, anyone who can reach the port can execute flows. A non-loopback bind only warns |
+| Code steps | Off, fail-closed | `SHIFT_ALLOW_CODE_STEPS=1` | Anyone holding `flows:write` can run Starlark on the runner. Sandboxed, but the sandbox assumes the author is not trusted |
+| Runner control API auth | **Open**, and therefore loopback-only | `SHIFT_RUNNER_USERS="user:bcrypt-hash:role;..."`, roles `admin`, `operator`, `viewer` | Unset, anything sharing the host can execute flows. `runnerd` refuses to start on a non-loopback address until you set it |
 | Connector environment | Allowlist. `SHIFT_` names are refused, so the runner's hub credentials never cross | `SHIFT_CONNECTOR_ENV_ALLOW=NAME,NAME` adds non-`SHIFT_` names | Widens what a connector reads from the runner's environment. Intended for ambient cloud identity (`AWS_ROLE_ARN`, `AZURE_CLIENT_ID`) |
 | Filesystem access | The `fs` connector permits **nothing** and says so | `SHIFT_FS_ROOTS=/path:/path` | Each root is a jail. Setting it to `/` lets any flow author read or delete anything the runner's uid can reach |
+| Internal egress from a connector | Refused. A document's `allow_local` is only a request | `SHIFT_ALLOW_LOCAL_EGRESS` on the runner, `1` or `true`, anything else fails closed | Every flow in the deployment can then reach loopback, the pod network, the Kubernetes API and cloud metadata. It also re-enables the three transport relaxations `allow_local` carries: `sftp` unverified host keys, `smtp` without STARTTLS, `ftp` credentials in plaintext |
 | Break-glass admin | Disabled | `SHIFT_HUB_ADMIN_TOKEN`, 16 characters minimum, env only so it stays out of process listings | Grants full admin in the default account with no database user row. Unset it once OIDC works |
 | Connector policy | Every connector allowed | `SHIFT_HUB_CONNECTOR_ALLOW` / `SHIFT_HUB_CONNECTOR_DENY` | Denied connectors are rejected at deploy with 422, hidden from list, 404 on resolve. A cloud hub should deny the dangerous ones |
 | Runner-to-hub auth | `both`: an mTLS certificate is preferred, a bearer secret is accepted | `SHIFT_HUB_RUNNER_AUTH=mtls` refuses bearer entirely | `mtls` is stricter and needs a runner CA at startup. `bearer` ignores certificates |
