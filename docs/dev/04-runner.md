@@ -597,6 +597,42 @@ this is per-invocation OVERHEAD rather than engine work):
 A fast laptop core is not a cloud vCPU — treat the ratios as the durable
 part and re-measure on target hardware before quoting a figure.
 
+### With the payload back in (added 2026-08-24)
+
+Every benchmark above sends one record in and discards the output at the
+runner, which takes the payload out of both directions. That is the right
+floor and it leaves the NDJSON codec, the component that dominates engine
+cost, out of the trigger-path picture entirely.
+
+`ResponseThroughput` and `WebhookPayloadThroughput` put it back, one per
+direction. One session, `GOMAXPROCS=4`, `-benchtime 3s`:
+
+| Records per invocation | `ResponseThroughput` (out) | `WebhookPayloadThroughput` (in) |
+|---:|---:|---:|
+| 1 | 7,401 tps | 8,666 tps |
+| 100 | 4,605 tps · 460k rec/s | 6,428 tps · 643k rec/s |
+| 1,000 | 1,354 tps · 1.35M rec/s | 2,909 tps · 2.91M rec/s |
+
+Two things fall out of that.
+
+**The built-in sink is 51% faster than the connector one.** At one record
+`ResponseThroughput` does 7,401 tps against `SyncRunThroughput`'s 4,890 in
+the same session, and the only difference is the sink: `@response` is
+in-process, `gen/discard` is a connector subprocess. So roughly a third of
+the sync path's per-invocation cost is the sink round trip, and 4,890 is
+the floor for a flow that ends at a connector, not the floor for the
+platform.
+
+**Ingest scales better than delivery.** At 1,000 records the webhook path
+moves 2.15× the records the response path does. Both run the same tokenizer
+on the way in; the response path additionally serialises and writes to an
+open socket the caller is draining, so it is paying for delivery, not
+parsing. Worth knowing before promising a request-reply SLA on a large
+result set.
+
+These are the trigger-path before numbers for the ndjson work in issue #1.
+The engine-side ones are in `docs/bench-M1.md` under "Perf sprint baseline".
+
 `SyncRunReportOverhead` tracking `SyncRunThroughput` is the regression
 guard for ADR-0035 §3: the hub execution report must stay **off** the
 response path. Reported inline it would pin the sync path near

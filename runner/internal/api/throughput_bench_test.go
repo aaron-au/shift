@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -183,23 +185,7 @@ func BenchmarkWebhookThroughput(b *testing.B) {
 	// One releaser returns a slot per completed execution. Lifetime totals
 	// are the signal: unlike the result ring they never evict, and unlike
 	// the report callback they carry no polling interval of their own.
-	go func() {
-		var released int64
-		for {
-			for done := finished(svc) - base; released < done; released++ {
-				select {
-				case slots <- struct{}{}:
-				case <-stop:
-					return
-				}
-			}
-			select {
-			case <-stop:
-				return
-			case <-time.After(200 * time.Microsecond):
-			}
-		}
-	}()
+	go releaseOnCompletion(svc, base, slots, stop)
 
 	url := srv.URL + "/hooks/bench"
 	start := time.Now()
@@ -251,6 +237,193 @@ func BenchmarkSyncRunReportOverhead(b *testing.B) {
 	})
 	b.StopTimer()
 	reportTPS(b, start)
+}
+
+// Everything above discards the flow's output at the runner (`gen/discard`)
+// and sends a one-record body in. So the whole family measures the trigger
+// path with the payload taken OUT of it, on both sides. That is the right
+// floor, and it leaves the two payload directions unmeasured — which is a
+// problem, because both of them run the NDJSON codec, the component that
+// dominates engine cost (docs/bench-M1.md).
+//
+// The two below close that. They sweep record count on a path where the
+// records actually cross the HTTP boundary, so a codec change shows up here
+// as well as in shift-bench:
+//
+//	response  runner -> caller, the ADR-0024 synchronous run. The @response
+//	          sink writes NDJSON to the open response.
+//	webhook   caller -> runner, the ADR-0016 push trigger. The @webhook
+//	          source parses NDJSON from the request body.
+//
+// Both report records/sec next to tps, because at 1,000 records an
+// invocations/sec figure on its own says nothing.
+
+// responseFlow returns a gen -> @response document emitting n records.
+func responseFlow(n int) string {
+	return `{"name":"resp",
+	  "source":{"connector":"gen","action":"gen","config":{"records":` + strconv.Itoa(n) + `}},
+	  "sink":{"connector":"@response"}}`
+}
+
+// BenchmarkResponseThroughput measures the synchronous run WITH a response
+// body — the request-reply path as a caller actually uses it.
+//
+// The body is drained, not discarded unread: an undrained response lets the
+// server finish writing into a socket buffer and stop, which would time the
+// runner's write rather than the delivery.
+func BenchmarkResponseThroughput(b *testing.B) {
+	for _, records := range []int{1, 100, 1000} {
+		b.Run(strconv.Itoa(records), func(b *testing.B) {
+			srv, _ := benchRunner(b, nil)
+			client := benchClient()
+			url := srv.URL + "/api/flows/run"
+			doc := responseFlow(records)
+
+			// Prove the flow runs and the response carries the records; a
+			// 422 would otherwise benchmark the error path and look fast.
+			if n := postCountLines(b, client, url, doc); n != records {
+				b.Fatalf("response carried %d records, want %d", n, records)
+			}
+
+			start := time.Now()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					if code := post(b, client, url, doc); code != http.StatusOK {
+						b.Fatalf("run = %d, want 200", code)
+					}
+				}
+			})
+			b.StopTimer()
+			reportTPS(b, start)
+			reportRecordsPerSec(b, start, records)
+		})
+	}
+}
+
+// BenchmarkWebhookPayloadThroughput is the ingest direction: an NDJSON body
+// of n records parsed by the @webhook source.
+//
+// Closed-loop for the same reason BenchmarkWebhookThroughput is — the path
+// answers 202 and executes later, so an open loop would measure how fast a
+// queue fills. The slot count is smaller here because each invocation
+// carries real work; a deep backlog would just add queueing to the figure.
+func BenchmarkWebhookPayloadThroughput(b *testing.B) {
+	for _, records := range []int{1, 100, 1000} {
+		b.Run(strconv.Itoa(records), func(b *testing.B) {
+			srv, svc := benchRunner(b, nil)
+			client := benchClient()
+
+			hookDoc := `{"document":{"name":"hookpayload",
+			  "source":{"connector":"@webhook","action":"ndjson"},
+			  "sink":{"connector":"gen","action":"discard"}}}`
+			if code := putJSON(b, client, srv.URL+"/api/webhooks/payload", hookDoc); code != http.StatusOK {
+				b.Fatalf("register hook = %d", code)
+			}
+			body := ndjsonBody(records)
+
+			inFlightCap := 4 * runtime.GOMAXPROCS(0)
+			slots := make(chan struct{}, inFlightCap)
+			for range inFlightCap {
+				slots <- struct{}{}
+			}
+			base := finished(svc)
+			stop := make(chan struct{})
+			defer close(stop)
+			go releaseOnCompletion(svc, base, slots, stop)
+
+			url := srv.URL + "/hooks/payload"
+			start := time.Now()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					<-slots
+					if code := post(b, client, url, body); code != http.StatusAccepted {
+						b.Fatalf("hook = %d, want 202", code)
+					}
+				}
+			})
+			// The tail is real work; excluding it would overstate throughput.
+			deadline := time.Now().Add(2 * time.Minute)
+			for finished(svc)-base < int64(b.N) {
+				if time.Now().After(deadline) {
+					b.Fatalf("only %d/%d executions completed", finished(svc)-base, b.N)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			b.StopTimer()
+			reportTPS(b, start)
+			reportRecordsPerSec(b, start, records)
+		})
+	}
+}
+
+// releaseOnCompletion returns one slot per completed execution, so accepts
+// cannot outrun executions. Shared by the two closed-loop webhook
+// benchmarks; lifetime totals are the signal for the reason given at the top
+// of this file.
+func releaseOnCompletion(svc *service.Service, base int64, slots chan<- struct{}, stop <-chan struct{}) {
+	var released int64
+	for {
+		for done := finished(svc) - base; released < done; released++ {
+			select {
+			case slots <- struct{}{}:
+			case <-stop:
+				return
+			}
+		}
+		select {
+		case <-stop:
+			return
+		case <-time.After(200 * time.Microsecond):
+		}
+	}
+}
+
+// ndjsonBody builds an n-record NDJSON request body.
+func ndjsonBody(n int) string {
+	var sb strings.Builder
+	for i := range n {
+		sb.WriteString(`{"id":`)
+		sb.WriteString(strconv.Itoa(i))
+		sb.WriteString(`,"name":"customer-`)
+		sb.WriteString(strconv.Itoa(i))
+		sb.WriteString(`","amount":12.34,"active":true,"region":"g001"}` + "\n")
+	}
+	return sb.String()
+}
+
+// postCountLines posts and returns the number of NDJSON lines that came
+// back, so a benchmark can assert the response really carried the records.
+func postCountLines(b *testing.B, client *http.Client, url, body string) int {
+	b.Helper()
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewReader([]byte(body)))
+	if err != nil {
+		b.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		b.Fatalf("run = %d, want 200", resp.StatusCode)
+	}
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		b.Fatal(err)
+	}
+	return bytes.Count(out, []byte("\n"))
+}
+
+// reportRecordsPerSec puts the payload axis next to the invocation axis, so
+// a tps figure is never read without the record count it was achieved at.
+func reportRecordsPerSec(b *testing.B, start time.Time, perInvocation int) {
+	b.Helper()
+	if elapsed := time.Since(start).Seconds(); elapsed > 0 {
+		b.ReportMetric(float64(b.N)*float64(perInvocation)/elapsed, "rec/s")
+	}
 }
 
 func putJSON(b *testing.B, client *http.Client, url, body string) int {

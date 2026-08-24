@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"runtime/pprof"
 	"strconv"
 	"strings"
 
@@ -33,6 +34,8 @@ func main() {
 		runs      = flag.Int("runs", 1, "repeat the scenario N times (reports each + a summary)")
 		warmup    = flag.Bool("warmup", false, "run one untimed warmup before measuring (steady-state, warm caches)")
 		jsonOut   = flag.Bool("json", false, "emit machine-readable JSON instead of the human report")
+		cpuProf   = flag.String("cpuprofile", "", "write a pprof CPU profile of the measured runs here")
+		memProf   = flag.String("memprofile", "", "write a pprof allocation profile (alloc_space) of the measured runs here")
 	)
 	flag.Parse()
 
@@ -66,13 +69,23 @@ func main() {
 		}
 	}
 
+	stopCPU, err := startCPUProfile(*cpuProf)
+	if err != nil {
+		fatal(err)
+	}
+
 	results := make([]result, 0, *runs)
 	for i := 0; i < *runs; i++ {
 		res, err := r.run(*scenario)
 		if err != nil {
+			stopCPU()
 			fatal(err)
 		}
 		results = append(results, res)
+	}
+	stopCPU()
+	if err := writeHeapProfile(*memProf); err != nil {
+		fatal(err)
 	}
 
 	if *jsonOut {
@@ -111,6 +124,57 @@ func fatal(err error) {
 	os.Exit(1)
 }
 
+// startCPUProfile begins sampling into path and returns the stop function.
+// Sampling starts AFTER any warmup run so the profile describes steady
+// state; an empty path returns a no-op, so callers need no branch.
+//
+// This is the honest CPU number. The user/sys figures in the report come
+// from getrusage and cover the whole process; only a pprof profile can say
+// which functions the cycles went to.
+func startCPUProfile(path string) (func(), error) {
+	if path == "" {
+		return func() {}, nil
+	}
+	f, err := os.Create(path) //nolint:gosec // G304: operator-supplied output path for a local bench harness
+	if err != nil {
+		return nil, fmt.Errorf("create cpu profile: %w", err)
+	}
+	if err := pprof.StartCPUProfile(f); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("start cpu profile: %w", err)
+	}
+	return func() {
+		pprof.StopCPUProfile()
+		if cerr := f.Close(); cerr != nil {
+			fmt.Fprintln(os.Stderr, "shift-bench: close cpu profile:", cerr)
+		}
+	}, nil
+}
+
+// writeHeapProfile writes the heap profile after the measured runs. Read it
+// as alloc_space: the totals are cumulative for the PROCESS, so a warmup run
+// or -runs > 1 is included. Profile with -runs 1 and no -warmup when the
+// per-record allocation figure has to line up with the report.
+func writeHeapProfile(path string) error {
+	if path == "" {
+		return nil
+	}
+	f, err := os.Create(path) //nolint:gosec // G304: operator-supplied output path for a local bench harness
+	if err != nil {
+		return fmt.Errorf("create mem profile: %w", err)
+	}
+	// Sample the live heap too, so inuse_space is usable from the same file.
+	runtime.GC()
+	if err := pprof.WriteHeapProfile(f); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write mem profile: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close mem profile: %w", err)
+	}
+	return nil
+}
+
 type runner struct {
 	size      int64
 	watermark int64
@@ -131,10 +195,19 @@ type result struct {
 	gcCycles   uint32
 }
 
-func (r runner) run(scenario string) (result, error) {
+func (r *runner) run(scenario string) (result, error) {
 	ctx := context.Background()
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
+	// getrusage is cumulative for the PROCESS, so the counter has to be read
+	// at both ends of the run and differenced. Reporting the raw counter made
+	// run 3 of 3 claim ~26s of user CPU for a 6.5s run, four runs' worth
+	// attributed to one. Sampling at the start of each run rather than
+	// carrying a baseline forward is what makes the FIRST run right too:
+	// a baseline that starts at zero bills run 1 for everything the process
+	// did before it, and -warmup would hide that by writing the field on its
+	// way past.
+	_, user0, sys0 := procUsage()
 
 	var rep stream.Report
 	var spillBytes int64
@@ -157,15 +230,16 @@ func (r runner) run(scenario string) (result, error) {
 
 	var after runtime.MemStats
 	runtime.ReadMemStats(&after)
-	rss, user, sys := procUsage()
+	rss, user1, sys1 := procUsage()
+	runUser, runSys := user1-user0, sys1-sys0
 	return result{
 		scenario:   scenario,
 		inputBytes: r.size,
 		report:     rep,
 		spillBytes: spillBytes,
 		peakRSS:    rss,
-		userCPU:    user.String(),
-		sysCPU:     sys.String(),
+		userCPU:    runUser.String(),
+		sysCPU:     runSys.String(),
 		totalAlloc: after.TotalAlloc - before.TotalAlloc,
 		mallocs:    after.Mallocs - before.Mallocs,
 		gcCycles:   after.NumGC - before.NumGC,
@@ -173,7 +247,7 @@ func (r runner) run(scenario string) (result, error) {
 }
 
 // transform: NDJSON in -> flatten -> filter -> project -> NDJSON out.
-func (r runner) transform(ctx context.Context) (stream.Report, error) {
+func (r *runner) transform(ctx context.Context) (stream.Report, error) {
 	src := ndjson.NewReader(newGenerator("ndjson", r.size, r.groups), ndjson.ReaderOptions{})
 	p := stream.New(src, "read-ndjson").
 		Flatten("_").
@@ -192,7 +266,7 @@ func (r runner) transform(ctx context.Context) (stream.Report, error) {
 }
 
 // csv: typed CSV in -> filter -> NDJSON out.
-func (r runner) csv(ctx context.Context) (stream.Report, error) {
+func (r *runner) csv(ctx context.Context) (stream.Report, error) {
 	src := csvf.NewReader(newGenerator("csv", r.size, r.groups), csvf.ReaderOptions{
 		Types: map[string]csvf.ColumnType{
 			"id":     csvf.TypeInt,
@@ -210,7 +284,7 @@ func (r runner) csv(ctx context.Context) (stream.Report, error) {
 
 // aggregate: NDJSON in -> group by region -> NDJSON out. High group
 // cardinality plus the watermark exercises spill.
-func (r runner) aggregate(ctx context.Context) (stream.Report, int64, error) {
+func (r *runner) aggregate(ctx context.Context) (stream.Report, int64, error) {
 	gov := mem.New(r.watermark)
 	src := ndjson.NewReader(newGenerator("ndjson", r.size, r.groups), ndjson.ReaderOptions{})
 	p := stream.New(src, "read-ndjson")
@@ -232,7 +306,7 @@ func (r runner) aggregate(ctx context.Context) (stream.Report, int64, error) {
 // baseline: the disk-light streaming engine's antithesis — read everything
 // into []map[string]any, transform, marshal back out. Exists to quantify
 // what the engine saves. Refuses very large inputs.
-func (r runner) baseline(ctx context.Context) (stream.Report, error) {
+func (r *runner) baseline(ctx context.Context) (stream.Report, error) {
 	if r.size > 2<<30 {
 		return stream.Report{}, errors.New("baseline refuses inputs over 2GiB (it buffers everything)")
 	}
@@ -263,8 +337,12 @@ func (res result) print() {
 	fmt.Printf("spill       %s\n", fmtBytes(res.spillBytes))
 	fmt.Printf("records out %s\n", fmtCount(rep.RecordsOut))
 	for _, op := range rep.Ops {
-		fmt.Printf("  op %-14s %8.2fs  in %-12s out %-12s\n",
-			op.Name, float64(op.Nanos)/1e9, fmtCount(op.RecordsIn), fmtCount(op.RecordsOut))
+		share := float64(0)
+		if rep.WallNanos > 0 {
+			share = 100 * float64(op.Nanos) / float64(rep.WallNanos)
+		}
+		fmt.Printf("  op %-14s %8.2fs  %5.1f%%  in %-12s out %-12s\n",
+			op.Name, float64(op.Nanos)/1e9, share, fmtCount(op.RecordsIn), fmtCount(op.RecordsOut))
 	}
 }
 

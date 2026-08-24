@@ -178,9 +178,9 @@ generators are deterministic.
 
 | What | Measured | Conditions |
 |---|---|---|
-| 1 GiB NDJSON transform | **24.3 MiB peak RSS**, 16.6 s, zero spill | Apple M4 Max, single pipeline, [docs/bench-M1.md](docs/bench-M1.md) |
-| 10 GiB, same transform | **24.30 MiB peak RSS** | Identical RSS at 10x the input. Memory is a function of the watermark, not of throughput |
-| Streaming vs a buffered `map[string]any` baseline | **80x less memory** (22.9 MiB against 1.83 GiB), 2x faster | 256 MiB input, same workload implemented both ways |
+| 1 GiB NDJSON transform | **14.05 MiB peak RSS**, 5.4 s, zero spill, **0.00 allocs/record** | Apple M4 Max, single pipeline, [docs/bench-M1.md](docs/bench-M1.md) |
+| 10 GiB, same transform | **14.12 MiB peak RSS** | Identical RSS at 10x the input. Memory is a function of the watermark, not of throughput |
+| Streaming vs a buffered `map[string]any` baseline | **131x less memory** (14.09 MiB against 1.85 GiB), 2.1x faster, 0.00 against 55.0 allocs/record | 256 MiB input, same workload implemented both ways |
 | Connector subprocess overhead | **1.32x** in-process wall time | Source *and* sink in a spawned process over gRPC/UDS, [docs/bench-M2.md](docs/bench-M2.md) |
 | Gateway added latency | **0.22 ms p50, 0.71 ms p99** | Single caller, mutual TLS, `instant` stub backend, [docs/bench-gateway.md](docs/bench-gateway.md) |
 | One gateway, dispatch throughput | 20,066 req/s over HTTP/2, 27,130 over HTTP/1.1 | Stub runners doing no work. Machinery, not executions |
@@ -191,6 +191,12 @@ wrong number. The 20,066 req/s figure is dispatch machinery against stubs, not
 integration throughput; ~9,300 executions/sec is the real one. And the gateway
 benchmark records 503s under sustained overload, which is the design working
 (it sheds rather than queues) rather than a clean sweep.
+
+The engine rows moved on 2026-08-24, all in the engine's favour, because the
+bench harness had been synthesising its input with `fmt.Appendf` inside the
+read stage's timed region and billing the engine for it. Every earlier figure
+here charged the engine 22% of the CPU and all of the allocations that the
+harness spent making up data.
 
 ## Experimental or in progress
 
