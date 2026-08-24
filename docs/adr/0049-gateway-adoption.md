@@ -9,9 +9,12 @@ Status: **BUILT (2026-08-07, `98bfcc6`).** The gateway side is
 migrations `0015_gateways.sql`, `0016_gateway_install_token.sql` and
 `0017_gateway_routes.sql`. The result is that the gateway holds no routes,
 roster or certificate of its own, and it runs that way in `deploy/k8s` under a
-deny-all-egress NetworkPolicy. Deferred: retiring the deprecated `-identity`
-and `-config` paths, and hub-generated install material — gateway records and
-install tokens are still hand-copied.
+deny-all-egress NetworkPolicy. The superseded paths are now **gone** (2026-08-24):
+`-identity`, `-config` and `gateway/internal/identity` are deleted, and
+`SHIFT_GATEWAY_CONTROL_TOKEN` is refused on a non-loopback `-control` bind, so
+adoption is the only way a gateway gets an identity or a route. Still deferred:
+hub-generated install material — gateway records and install tokens are
+hand-copied.
 
 Amends ADR-0038 §6a (how configuration reaches the gateway) and resolves the
 bootstrap inversion recorded in `docs/dev/09-gateway.md` § "Not built yet".

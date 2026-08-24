@@ -90,10 +90,13 @@ spec:
             claimName: shift-postgres
 ---
 # Mints the trust material ONCE onto the shared volume: the control-plane CA,
-# the hub's server certificate, the KEK, and the gateway's identity bundle
-# (ADR-0041). Re-running is a no-op — it keeps existing material rather than
-# regenerating, because regenerating would invalidate the trust every runner
-# and gateway already holds.
+# the hub's server certificate and the KEK. No gateway key is pre-minted here.
+# A gateway generates its own and is issued a certificate over it at adoption
+# (ADR-0049), so a bootstrap job has nothing to hand it.
+#
+# Re-running is a no-op — it keeps existing material rather than regenerating,
+# because regenerating would invalidate the trust every runner and gateway
+# already holds.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -184,10 +187,9 @@ spec:
             # that issued its own identity, and the hub presents a client
             # certificate from it when it pushes policy.
             #
-            # Setting these is what turns the gateway from a box holding a
-            # hand-placed config file into one the hub OWNS: routes and the
-            # runner roster are derived from hub state on every pass and
-            # pushed. Without them the hub mints no gateway identity, never
+            # Setting these is what makes the gateway a box the hub OWNS:
+            # routes and the runner roster are derived from hub state on every
+            # pass and pushed. Without them the hub mints no gateway identity, never
             # dials, and a polling runner is refused because no roster ever
             # arrives (ADR-0041 fail-closed).
             - name: SHIFT_HUB_GATEWAY_CA_CERT

@@ -7,7 +7,7 @@
 // would carry it forever.
 //
 // Local configuration is limited to facts about THIS HOST: listen addresses,
-// the identity bundle path, log level. Everything about what we serve —
+// the adoption state directory, log level. Everything about what we serve —
 // routes, allowlists, rate limits, TLS mode, certificates — arrives pushed
 // from the hub and lives only in memory. The gateway never opens a connection
 // into the internal network; the hub dials it, and runners poll it.
@@ -31,7 +31,6 @@ import (
 
 	"github.com/aaron-au/shift/gateway/internal/adopt"
 	"github.com/aaron-au/shift/gateway/internal/config"
-	"github.com/aaron-au/shift/gateway/internal/identity"
 	"github.com/aaron-au/shift/gateway/internal/ingress"
 	"github.com/aaron-au/shift/gateway/internal/runners"
 )
@@ -81,17 +80,14 @@ func run() error {
 		publicAddr  = flag.String("public", ":8443", "public listener (inbound requests)")
 		controlAddr = flag.String("control", "127.0.0.1:8444", "control listener (runner poll/deliver, hub config push)")
 		stateDir    = flag.String("state", os.Getenv("SHIFT_GATEWAY_STATE"), "adoption state directory (ADR-0049); the gateway generates its own key here and waits to be adopted")
-		identityDir = flag.String("identity", os.Getenv("SHIFT_GATEWAY_IDENTITY"), "DEPRECATED (superseded by -state, ADR-0049): directory holding a hand-placed identity bundle (ADR-0041)")
-		configFile  = flag.String("config", "", "bootstrap configuration file (development only; the hub is the source of truth)")
 		debug       = flag.Bool("debug", false, "verbose logging")
 	)
 	flag.Parse()
 
-	// Env, never a flag: a flag would put the shared secret into every process
+	// Env, never a flag: a flag would put the install token into every process
 	// listing on the host (same rule as the runner's hub registration token).
-	// Env only — a flag would leak the token into process listings. Single-use
-	// and burned at adoption, so it is a bootstrap credential rather than a
-	// standing one (ADR-0049 §1a).
+	// It is single-use and burned at adoption, so it is a bootstrap credential
+	// rather than a standing one (ADR-0049 §1a).
 	installToken := os.Getenv("SHIFT_GATEWAY_INSTALL_TOKEN")
 	if installToken == "" {
 		// Compose and k8s hand secrets over as files.
@@ -104,20 +100,14 @@ func run() error {
 		}
 	}
 
-	controlToken := os.Getenv("SHIFT_GATEWAY_CONTROL_TOKEN")
-	if controlToken == "" {
-		if p := os.Getenv("SHIFT_GATEWAY_CONTROL_TOKEN_FILE"); p != "" {
-			raw, err := os.ReadFile(p) //nolint:gosec // G304: operator-configured token file (env)
-			if err != nil {
-				return fmt.Errorf("SHIFT_GATEWAY_CONTROL_TOKEN_FILE: %w", err)
-			}
-			controlToken = strings.TrimSpace(string(raw))
-		}
+	controlToken, err := controlSecret(*controlAddr)
+	if err != nil {
+		return err
 	}
-	// Adoption state (ADR-0049) is the modern path: the gateway generates its
-	// own anchor key and waits for the hub to dial it. The hand-placed bundle
-	// below is the superseded one, kept until the hub push side is proven end
-	// to end in a deployment.
+
+	// Adoption state (ADR-0049): the gateway generates its own anchor key and
+	// waits for the hub to dial it. It is the only way this binary comes by an
+	// identity — the hand-placed bundle of ADR-0041 §2 is gone.
 	var st *adopt.State
 	if *stateDir != "" {
 		s, err := adopt.Open(*stateDir, installToken)
@@ -126,25 +116,8 @@ func run() error {
 		}
 		st = s
 	}
-	if st != nil && *identityDir != "" {
-		// Two sources of identity is one too many; refusing beats picking.
-		return errors.New("-state and -identity are alternatives: -state adopts (ADR-0049), " +
-			"-identity loads a hand-placed bundle (ADR-0041). Set one")
-	}
 
-	// Load the identity bundle first: it decides whether the control listener
-	// can be mutually authenticated, which decides whether the weaker
-	// alternatives below are even considered.
-	var bundle *identity.Bundle
-	if *identityDir != "" {
-		b, err := identity.Load(*identityDir)
-		if err != nil {
-			return err
-		}
-		bundle = b
-	}
-
-	// FAIL CLOSED, and mTLS is the only thing that satisfies it off-host.
+	// FAIL CLOSED, and adoption is the only thing that satisfies it off-host.
 	//
 	// An unauthenticated /poll reachable off-host lets anyone park a fake
 	// runner: they receive real inbound payloads and can deliver forged
@@ -160,24 +133,11 @@ func run() error {
 	// gateway from anything that answered on that address. Payload flows
 	// toward whoever wins that race.
 	//
-	// The failure mode this closes is not "somebody configured it wrong". It
-	// is a deployment that stands up on the token, works, and is never
-	// adopted — so the mTLS path exists in the binary, is never exercised,
-	// and everyone believes it is on. An available-but-unused security
-	// control is the one that rots, so the configuration is removed rather
-	// than deprecated.
-	//
 	// Loopback stays exempt: nothing off-host can reach it, and that is the
 	// dev and single-box path.
-	if st == nil && bundle == nil && !loopbackOnly(*controlAddr) {
-		hint := "set -state (ADR-0049 adoption, recommended) or -identity (ADR-0041), " +
-			"or bind -control to 127.0.0.1"
-		if controlToken != "" {
-			hint = "SHIFT_GATEWAY_CONTROL_TOKEN is set, and a shared secret is NO LONGER accepted " +
-				"off-host: it cannot tell the runner that this gateway is real, so payload can be " +
-				"intercepted by anything that answers on this address. " + hint
-		}
-		return fmt.Errorf("control listener %q is not loopback and has no mTLS identity: %s", *controlAddr, hint)
+	if st == nil && !loopbackOnly(*controlAddr) {
+		return fmt.Errorf("control listener %q is not loopback and has no mTLS identity: "+
+			"set -state (ADR-0049 adoption) or bind -control to 127.0.0.1", *controlAddr)
 	}
 
 	// Logging setup is duplicated from pkg/shiftlog on purpose (ADR-0046 §2):
@@ -211,24 +171,6 @@ func run() error {
 	reg := runners.New()
 	h := ingress.New(reg, log)
 
-	if *configFile != "" {
-		// Development bootstrap only. In a real deployment the hub pushes
-		// configuration over the mutually-authenticated control listener and
-		// this flag stays unset — a route defined locally is a second source
-		// of truth, and the failure mode is serving stale policy instead of a
-		// clean 503.
-		cfg, err := loadConfig(*configFile)
-		if err != nil {
-			return fmt.Errorf("config %s: %w", *configFile, err)
-		}
-		if err := h.SetConfig(cfg); err != nil {
-			return fmt.Errorf("config %s: %w", *configFile, err)
-		}
-		log.Warn("configuration loaded from a local file; the hub is the source of truth in a real deployment",
-			"event", "gateway.config.local_file",
-			"file", *configFile, "version", cfg.Version, "routes", len(cfg.Routes))
-	}
-
 	// Two listeners with different exposure. The public one faces the
 	// internet; the control one carries runner poll/deliver and (later) the
 	// hub's config push, and must NEVER be published — an unauthenticated
@@ -236,9 +178,9 @@ func run() error {
 	// impersonating a runner. It defaults to loopback for that reason.
 	ctrlMux := http.NewServeMux()
 	dispatch := ingress.NewDispatch(reg, log, controlToken)
-	if bundle != nil || st != nil {
+	if st != nil {
 		// Placement is asserted by the hub, keyed by the identity each runner
-		// proves with its client certificate (ADR-0041 §3). Without a bundle
+		// proves with its client certificate (ADR-0041 §3). Without adoption
 		// there is no proven identity, so the roster cannot be consulted and
 		// runners park labelled only by whatever the (absent) roster says —
 		// which is why the roster is wired ONLY in the mTLS case.
@@ -252,9 +194,9 @@ func run() error {
 	}
 	dispatch.Routes(ctrlMux)
 	if st != nil {
-		// Adoption, renewal and the configuration push (ADR-0049). Applying a
-		// pushed configuration goes through the SAME validation as a local
-		// file: the hub is authoritative, but it is not exempt.
+		// Adoption, renewal and the configuration push (ADR-0049). A pushed
+		// configuration is parsed and validated like any other input: the hub
+		// is authoritative, but it is not exempt.
 		adopt.Handler(ctrlMux, st, buildVersion, func(raw []byte) error {
 			cfg, err := parseConfig(raw)
 			if err != nil {
@@ -285,11 +227,8 @@ func run() error {
 		Handler:           ctrlMux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	switch {
-	case st != nil:
+	if st != nil {
 		ctrl.TLSConfig = st.ControlTLS()
-	case bundle != nil:
-		ctrl.TLSConfig = bundle.ServerTLS()
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
@@ -304,7 +243,7 @@ func run() error {
 	}()
 
 	errc := make(chan error, 2)
-	go func() { errc <- serveControl(ctrl, st != nil || bundle != nil) }()
+	go func() { errc <- serveControl(ctrl, st != nil) }()
 	go func() { errc <- serve(srv) }()
 
 	// Unconfigured is the correct starting state, not a fault: the gateway
@@ -320,15 +259,11 @@ func run() error {
 	// this gateway permanently, because renewing it would mean dialling the
 	// hub. Renewal is the hub's job to PUSH (ADR-0041 §4).
 	identityID, certExpires := "", ""
-	switch {
-	case st != nil:
+	if st != nil {
 		identityID = st.GatewayID()
 		if na := st.NotAfter(); !na.IsZero() {
 			certExpires = na.UTC().Format(time.RFC3339)
 		}
-	case bundle != nil:
-		identityID = bundle.ID
-		certExpires = bundle.NotAfter.UTC().Format(time.RFC3339)
 	}
 	if st != nil && !st.Adopted() {
 		// Nothing for a human to copy: the hub already holds the install token
@@ -363,7 +298,10 @@ func run() error {
 		"control", *controlAddr,
 		"configured", h.Configured(),
 		"identity", identityID,
-		"control_mtls", bundle != nil,
+		// Adoption is what turns the control listener mutual: unadopted it
+		// serves the anchor and asks for no client certificate, so reporting
+		// the state directory rather than the posture would overstate it.
+		"control_mtls", st != nil && st.Adopted(),
 		"cert_expires", certExpires,
 		// Whether the control listener authenticates at all — never anything
 		// about the credential itself.
@@ -379,11 +317,47 @@ func run() error {
 	return <-errc
 }
 
+// controlSecret returns the shared secret to require on the control listener,
+// and refuses one that would not be honoured.
+//
+// The secret is a LOOPBACK AFFORDANCE and nothing else. Off-host it is not an
+// alternative to adoption: it proves the caller knows a string, which says
+// nothing about WHICH runner is calling, and — the half that decides where
+// payload goes — tells a polling runner nothing about whether this gateway is
+// real. Adoption (ADR-0049) is the only credential that answers both.
+//
+// Setting it on a non-loopback listener is therefore refused rather than
+// ignored. Ignoring it silently is the worse failure: the deployment believes
+// its control port is authenticated by a secret, and every log line and health
+// answer would agree with it.
+func controlSecret(controlAddr string) (string, error) {
+	token := os.Getenv("SHIFT_GATEWAY_CONTROL_TOKEN")
+	if token == "" {
+		// Compose and k8s hand secrets over as files.
+		if p := os.Getenv("SHIFT_GATEWAY_CONTROL_TOKEN_FILE"); p != "" {
+			raw, err := os.ReadFile(p) //nolint:gosec // G304: operator-configured token file (env)
+			if err != nil {
+				return "", fmt.Errorf("SHIFT_GATEWAY_CONTROL_TOKEN_FILE: %w", err)
+			}
+			token = strings.TrimSpace(string(raw))
+		}
+	}
+	if token == "" {
+		return "", nil
+	}
+	if !loopbackOnly(controlAddr) {
+		return "", fmt.Errorf("SHIFT_GATEWAY_CONTROL_TOKEN is set and -control %q is not loopback: "+
+			"a shared secret is a loopback-only affordance, never a substitute for adoption "+
+			"(ADR-0049). Unset it, or bind -control to 127.0.0.1", controlAddr)
+	}
+	return token, nil
+}
+
 // loopbackOnly reports whether addr binds only the loopback interface.
 //
 // A bare port (":8444") or an empty host binds EVERY interface, so those are
 // deliberately not loopback — that is the shape a container ships with, and
-// the shape that must carry a secret.
+// the shape that must be adopted.
 func loopbackOnly(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -399,9 +373,9 @@ func loopbackOnly(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// serveControl starts the control listener, with TLS when an identity bundle
-// is present. ListenAndServeTLS with empty paths uses the certificates already
-// on TLSConfig.
+// serveControl starts the control listener, with TLS once there is adoption
+// state to serve. ListenAndServeTLS with empty paths uses the certificates
+// already on TLSConfig.
 func serveControl(s *http.Server, tls bool) error {
 	var err error
 	if tls {
@@ -422,19 +396,11 @@ func serve(s *http.Server) error {
 	return nil
 }
 
-func loadConfig(path string) (*config.Config, error) {
-	b, err := os.ReadFile(path) // #nosec G304 -- operator-supplied path, by design
-	if err != nil {
-		return nil, err
-	}
-	return parseConfig(b)
-}
-
-// parseConfig decodes a configuration document, whoever supplied it.
+// parseConfig decodes a configuration document pushed by the hub.
 //
-// Shared by the local file and the hub's push on purpose: the hub is
-// authoritative, but authoritative is not the same as exempt. A malformed push
-// must be rejected exactly as loudly as a malformed file.
+// The hub is authoritative, and authoritative is not the same as exempt: a
+// malformed push is rejected here before anything downstream sees it, and
+// SetConfig validates what parses.
 func parseConfig(b []byte) (*config.Config, error) {
 	var c config.Config
 	if err := json.Unmarshal(b, &c); err != nil {

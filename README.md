@@ -333,7 +333,7 @@ the variable unset.
 | Publisher trust | The trusted key set is fetched from the hub | `SHIFT_TRUSTED_KEYS=<base64>,...` makes the pinned set **exclusive** | Pinning disables hub key refresh, so a rotated publisher key stops verifying until you update the pin |
 | Secrets | Disabled unless a KEK is configured | `SHIFT_HUB_KEK_FILE`, plus `SHIFT_HUB_KEK_FILES_OLD` for rotation | Without it the secret endpoints are off. Only local-file KEKs are wired; KMS providers are designed, not built |
 | Rate limiting | Off (`rps <= 0`) | `SHIFT_HUB_RL_ADMIN_RPS`, `_RUNNER_RPS`, `_PUBLIC_RPS`, `SHIFT_RUNNER_RL_WEBHOOK_RPS` | Per-process overload protection, not a global quota. Health and metrics endpoints stay exempt |
-| Gateway control listener | Fails closed off-loopback without an mTLS identity | `SHIFT_GATEWAY_CONTROL_TOKEN` is an *extra* bearer check, never a substitute | A shared secret alone is refused off-host, because runner impersonation is payload interception |
+| Gateway control listener | Fails closed off-loopback without an adopted mTLS identity | `SHIFT_GATEWAY_CONTROL_TOKEN` adds a bearer check on a **loopback** bind only | Set it with a non-loopback `-control` and gatewayd exits. A shared secret cannot tell a runner that the gateway is real, and runner impersonation is payload interception |
 | Hub TLS | Plaintext unless configured | `SHIFT_HUB_TLS_CERT`, `SHIFT_HUB_TLS_KEY` | Set them |
 
 Two variables appear in ADRs but no code reads them: `SHIFT_ALLOW_INSECURE_TLS`
