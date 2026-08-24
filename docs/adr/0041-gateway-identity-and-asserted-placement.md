@@ -2,9 +2,13 @@
 
 Date: 2026-08-05
 
-Status: **BUILT (2026-08-06, `2e4c237`).** The control listener runs mutual TLS
-and fails closed off-loopback without an identity (`gateway/internal/identity`),
-certificates come from the hub's control-plane CA (`hub/internal/pki`), and a
+Status: **BUILT (2026-08-06, `2e4c237`), §2 superseded by ADR-0049 and now
+REMOVED (2026-08-24).** The control listener runs mutual TLS and fails closed
+off-loopback without an identity, and the identity now arrives only by
+adoption: `gateway/internal/identity` and the `-identity` flag that loaded a
+hand-placed bundle are deleted, because `deploy/k8s` proved the adoption path
+end to end and nothing else used them. Read §2 below as history.
+Certificates come from the hub's control-plane CA (`hub/internal/pki`), and a
 runner's poll body carries no labels at all — `runner/internal/gwclient/wire.go`
 records that omission as the security property, since a runner that states its
 own placement can promote itself onto any route. Supersedes the interim shared
@@ -82,6 +86,13 @@ The certificate's subject carries the **runner id** and nothing else of
 consequence — specifically **not** the labels (see §3).
 
 ### 2. The identity bundle is placed by hand, once
+
+> **Superseded by [ADR-0049](0049-gateway-adoption.md), and removed from the
+> code on 2026-08-24.** The reasoning below still holds, and adoption solves it
+> better: the gateway generates its own key and is issued a certificate over
+> it, so no private key is ever copied between hosts and no bundle is ever
+> downloaded. `gatewayd` has no `-identity` flag. The rest of this section is
+> kept because it is why adoption looks the way it does.
 
 A gateway cannot dial the hub, so it cannot register with it. Bootstrap
 therefore inverts: an administrator downloads an **identity bundle** from the

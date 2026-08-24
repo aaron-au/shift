@@ -60,12 +60,12 @@ spec:
             - -control=:8444
             # Adoption state (ADR-0049). The gateway generates its own key
             # here and waits; the hub dials, proves it holds this gateway's
-            # one-time install token, and issues the identity. No -identity:
-            # the hand-placed bundle is superseded, and two sources of identity
-            # is one too many (the binary refuses both together).
+            # one-time install token, and issues the identity. It is the only
+            # way this binary comes by an identity — the hand-placed bundle
+            # and its -identity flag are gone.
             #
-            # No -config either. Routes and the runner roster are hub state,
-            # pushed over this same channel.
+            # Routes and the runner roster arrive over this same channel.
+            # There is no flag that loads them from a file.
             - -state=/state
           env:
             # Each replica is a SEPARATE gateway with its own hub record, its
@@ -79,11 +79,12 @@ spec:
                   fieldPath: metadata.name
             - name: SHIFT_GATEWAY_INSTALL_TOKEN_FILE
               value: /install/$(POD_NAME)
-          # No SHIFT_GATEWAY_CONTROL_TOKEN. The shared secret is gone from
-          # this bundle deliberately: it authenticated the CALLER to the
-          # gateway and told the runner nothing about the gateway, so it was
-          # the half of the problem that did not matter. mTLS replaces it in
-          # both directions.
+          # No SHIFT_GATEWAY_CONTROL_TOKEN, and setting one here would stop
+          # the pod from starting: -control binds all interfaces, and the
+          # token is a loopback-only affordance. It authenticated the CALLER
+          # to the gateway and told the runner nothing about the gateway,
+          # which is the half of the problem that decides where payload goes.
+          # mTLS replaces it in both directions.
           ports:
             - name: public
               containerPort: 8443

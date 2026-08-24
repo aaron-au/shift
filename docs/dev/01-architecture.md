@@ -54,7 +54,7 @@ whenever govulncheck flags a reachable stdlib CVE).
 | `connectors` | Connector binaries. | `cmd/shift-connector-*`, `cmd/shift-bench-remote` |
 | `runner` | The spoke: executes flows, exposes the dashboard/API, leases from the hub, polls gateways for inbound work. | `cmd/runnerd`, `internal/*` (incl. `hubclient`, `leaseloop`, `gwclient`, `service`, `connpool`) |
 | `hub` | Control plane: durable queue, flow versions, runner identity, OIDC + tenancy, envelope secrets, signed connector registry, HA scheduler, studio. Never payload. | `cmd/hubd`, `cmd/shift-bootstrap`, and 14 `internal/*` packages — `store`, `api`, `oidcauth`, `perm`, `kek`, `secrets`, `scheduler`, `connpolicy`, `pki`, `gwsync`, `gwpush`, `ratelimit`, `telemetry`, `pgtest` |
-| `gateway` | The optional DMZ front door (ADR-0038). Stdlib-only; no DB, no KEK, no secrets, no queue. No runner polling ⇒ 503. | `cmd/gatewayd`, `internal/{config,runners,ingress,adopt,identity,leaktest}` |
+| `gateway` | The optional DMZ front door (ADR-0038). Stdlib-only; no DB, no KEK, no secrets, no queue. No runner polling ⇒ 503. | `cmd/gatewayd`, `internal/{config,runners,ingress,adopt,leaktest}` |
 | `proto` | gRPC contracts (not a Go module; generated code is committed). | `connector/v1` |
 
 ## How an execution flows (local intake; hub lease intake is identical below the top arrow)

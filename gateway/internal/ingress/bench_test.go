@@ -20,7 +20,6 @@ import (
 	"crypto/tls"
 
 	"github.com/aaron-au/shift/gateway/internal/config"
-	"github.com/aaron-au/shift/gateway/internal/identity"
 	"github.com/aaron-au/shift/gateway/internal/ingress"
 	"github.com/aaron-au/shift/gateway/internal/runners"
 )
@@ -160,14 +159,8 @@ func newRig(tb testing.TB, nRunners int, b backend, payload int, w wire) *rig {
 	var ca *testCA
 	if w.secure {
 		ca = newTestCA(tb)
-		dir := tb.TempDir()
-		writeGatewayBundle(tb, dir, ca, "gw-bench")
-		bundle, err := identity.Load(dir)
-		if err != nil {
-			tb.Fatal(err)
-		}
 		ctrl := httptest.NewUnstartedServer(mux)
-		ctrl.TLS = bundle.ServerTLS()
+		ctrl.TLS = gatewayControlTLS(tb, ca, "gw-bench")
 		ctrl.EnableHTTP2 = w.h2
 		ctrl.StartTLS()
 		r.control = ctrl
@@ -628,12 +621,6 @@ func drive(t *testing.T, r *rig, conc, perWorker int) ([]time.Duration, *failure
 // with the wrong figure.
 func BenchmarkControlHandshake(bch *testing.B) {
 	ca := newTestCA(bch)
-	dir := bch.TempDir()
-	writeGatewayBundle(bch, dir, ca, "gw-bench")
-	bundle, err := identity.Load(dir)
-	if err != nil {
-		bch.Fatal(err)
-	}
 	cfg := &config.Config{Version: 1,
 		Routes:  []config.Route{{Path: "/bench", Flow: "bench"}},
 		Runners: []config.Runner{{ID: "rnr-0", Labels: map[string]string{"environment": "production"}}},
@@ -641,7 +628,7 @@ func BenchmarkControlHandshake(bch *testing.B) {
 	mux := http.NewServeMux()
 	ingress.NewDispatch(runners.New(), discardLogger(), "").WithLabels(cfg.LabelsFor).Routes(mux)
 	ctrl := httptest.NewUnstartedServer(mux)
-	ctrl.TLS = bundle.ServerTLS()
+	ctrl.TLS = gatewayControlTLS(bch, ca, "gw-bench")
 	ctrl.EnableHTTP2 = true
 	ctrl.StartTLS()
 	defer ctrl.Close()

@@ -106,7 +106,7 @@ connectors/ Twelve connector binaries (cmd/shift-connector-*): amqp, azureblob, 
 proto/      gRPC contracts (ADR-0007: batches cross as opaque binary frames, never per-record proto)
 gateway/    gatewayd (ADR-0038, in progress — see docs/dev/09-gateway.md): the OPTIONAL, sole
   internal/{config,runners,ingress}   publicly reachable component, DMZ-deployable. Stdlib-only by
-  internal/{adopt,identity,leaktest}  depguard rule (a security property: this is the one box in a
+  internal/{adopt,leaktest}           depguard rule (a security property: this is the one box in a
                                       DMZ). Nothing in the DMZ initiates inward — hub PUSHES config,
                                       runners LONG-POLL for work, so the set of runners polling IS
                                       the set available (no liveness table, no dead backends, and
@@ -126,16 +126,20 @@ gateway/    gatewayd (ADR-0038, in progress — see docs/dev/09-gateway.md): the
                                       runner is the number to quote for work done. Control listener is
                                       mTLS and FAILS CLOSED
                                       off-loopback without an identity — a shared secret is no longer
-                                      accepted there (runner impersonation = payload interception).
+                                      accepted there (runner impersonation = payload interception);
+                                      SHIFT_GATEWAY_CONTROL_TOKEN is loopback-only and setting it on
+                                      a non-loopback -control STOPS THE PROCESS (TC-064).
                                       Hub adoption + config push are BUILT and proven in deploy/k8s
                                       (hub/internal/{gwsync,gwpush} → gateway /pair,/adopt,/config):
-                                      the gateway holds no routes, roster or certificate of its own.
+                                      the gateway holds no routes, roster or certificate of its own,
+                                      and adoption is now the ONLY way it gets an identity — the
+                                      -identity bundle, gateway/internal/identity and the -config
+                                      bootstrap file are deleted (ADR-0041 §2 superseded by ADR-0049).
                                       A runner pins each gateway's hub-assigned id — hub-issued
                                       gateway certs carry no SAN, and chain-only would trust every
                                       runner in the fleet. Not yet: hub-generated install material
                                       (gateway records + install tokens are still hand-copied),
-                                      retiring the deprecated -identity/-config paths, proxy routes
-                                      (ADR-0040 draft).
+                                      proxy routes (ADR-0040 draft).
 runner/     runnerd (M3a+M3b+M4b, done — see docs/dev/04-runner.md): flow docs → engine pipelines,
   internal/{flow,connpool,task,service,api}   resource-governed admission (ADR-0005), connector pool,
   internal/gwclient                           gateway intake (ADR-0038): polls each gateway OUTBOUND,

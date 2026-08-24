@@ -120,6 +120,13 @@ the `-state` directory holding the identity, log level. The moment a route or
 an allowlist lands locally there are two sources of truth, and the failure mode
 is serving stale policy instead of a clean 503.
 
+There is no flag that loads a configuration from disk. `gatewayd` once had a
+`-config` bootstrap file for development, and it is gone: `POST /config` from
+an adopted hub is the only way routes reach the gateway. A development
+convenience that installs route policy is the second source of truth this
+section exists to refuse, and a deployment that ran on it would never exercise
+the push path.
+
 An unconfigured gateway serves 503 and says so on health. That is the **correct
 starting state**, not a fault — and the diagnostic that matters lives on the
 hub (`last contact: never` against the gateway record), because a passive
@@ -270,23 +277,43 @@ parts:
    compromised runner stand up a listener and be handed inbound payload to
    answer.
 3. **A fail-closed start-up rule.** gatewayd REFUSES TO START when the control
-   listener is non-loopback and it holds no mTLS identity, from either `-state`
-   adoption or the deprecated `-identity` bundle. Refused rather than warned: a
-   warning is something a deployment scrolls past, and the failure mode here is
-   silent payload interception.
+   listener is non-loopback and it has no `-state` directory to be adopted
+   into. Refused rather than warned: a warning is something a deployment
+   scrolls past, and the failure mode here is silent payload interception.
 
-**`SHIFT_GATEWAY_CONTROL_TOKEN` is no longer accepted off-host.** The start-up
-gate names it when it is set, and says so. A shared secret cannot say WHICH
-runner is calling, so nothing can be attributed or revoked per runner, and it
-tells a polling runner nothing about whether the gateway answering is real. It
-survives only as a loopback affordance for development and single-box runs,
-where nothing off-host can reach the port at all: set it and poll/deliver
-require the bearer (SHA-256 at rest, constant-time compare, sent by the runner
-as `SHIFT_GATEWAY_TOKEN`); leave it unset on loopback and they are open.
+Adoption is the only way this binary comes by an identity. The hand-placed
+`-identity` bundle of ADR-0041 §2 is deleted, along with the
+`gateway/internal/identity` package that loaded it. `deploy/k8s` proved the
+adoption path end to end, so the bundle had no user left, and two ways to
+obtain the one credential that decides where payload goes are one too many.
 
-The reason for removing it rather than deprecating it is the deployment that
-stands up on the token, works, and is never adopted. The mTLS path is then in
-the binary, never exercised, and everyone believes it is on.
+**`SHIFT_GATEWAY_CONTROL_TOKEN` is a loopback affordance, and the binary
+enforces that.** Set it with a non-loopback `-control` bind and gatewayd exits
+with an error naming the variable. It is not ignored, because a token that is
+quietly dropped leaves an operator believing the control port is authenticated
+when it is open. On loopback it still works: poll and deliver then require the
+bearer (SHA-256 at rest, constant-time compare, sent by the runner as
+`SHIFT_GATEWAY_TOKEN`), and leaving it unset leaves them open, which is the
+same exposure any loopback-only port has.
+
+Off-host the token was never worth having. It cannot say WHICH runner is
+calling, so nothing is attributable or revocable per runner, and it tells a
+polling runner nothing about whether the gateway answering is real. That second
+half is the one that decides where payload goes.
+
+**The listener changes posture at adoption.** Unadopted it serves the anchor
+certificate and asks for no client certificate. Adopted it serves the
+hub-issued identity and requires one, verified against BOTH control CAs, the
+gateway CA for the hub and the runner CA for runners. Role comes from which CA
+signed the peer, never from the name it carries: both are trusted here, and a
+name check would let a runner whose certificate happened to be named `hub` push
+routes.
+
+Adoption is a **pairing** (ADR-0049 §1a). The hub mints a one-time install
+token, the operator supplies it at deploy time, and the hub learns the
+gateway's key on the first dial rather than being told it in advance. Both
+proofs are HMACs bound to the fingerprint on the wire, so a TLS-terminating
+interceptor fails both checks. The token is burned at both ends on success.
 
 Eight routes share the control mux. Three are the runner's, and five are the
 hub's:
@@ -373,6 +400,10 @@ caller's bearer token, source allowlist and body cap are ingress policy and have
 nothing to do with what a flow does with a record. Putting them in the flow
 would mean editing a flow to rotate a credential.
 
+A gateway refuses a configuration **older** than the one it holds. The version
+is a monotonic generation; applying a push that lost a race would roll the
+gateway back onto a stale roster, serving a runner the hub has since revoked.
+
 Every edit funnels through one of two call sites in `hub/internal/api/routes.go`,
 and both raise the configuration generation. A change that landed without
 bumping would leave gateways serving policy the hub no longer believes in, and
@@ -401,37 +432,6 @@ being applied.
   stage 2). The hub holds every fact needed to emit that step — the gateway
   record, the token, the manifest around it — so this is a gap rather than a
   design; see the install-generator issue.
-- **Retire the superseded paths.** `-state` (ADR-0049) now adopts, and the
-  control listener switches posture with adoption: unadopted it serves the
-  anchor certificate and asks for no client certificate; adopted it serves the
-  hub-issued identity and requires one, verified against BOTH control CAs —
-  the gateway CA for the hub, the runner CA for runners. Role is attributed by
-  which CA signed the peer, never by the name it carries, because both are
-  trusted here and a name check would let a runner named `hub` push routes.
-
-  Adoption is a **pairing** (ADR-0049 §1a): the hub mints a one-time install
-  token, the operator supplies it at deploy time, and the hub learns the
-  gateway's key on the first dial rather than being told it in advance. Both
-  proofs are HMACs bound to the fingerprint on the wire, so a TLS-terminating
-  interceptor fails both checks. The token is burned at both ends on success.
-
-  The hand-placed `-identity` bundle is deprecated and now unused:
-  `deploy/k8s` runs the adoption path end to end, so nothing depends on it any
-  more and it can go. `SHIFT_GATEWAY_CONTROL_TOKEN` is no longer accepted on a
-  non-loopback control listener at all — a shared secret authenticates the
-  caller to the gateway and tells a polling runner nothing about the gateway,
-  which is the half of the problem that does not matter.
-
-  What a runner verifies is the gateway's **hub-assigned id**, pinned per
-  address from the same discovery answer that gave it the address. A hub-issued
-  gateway certificate carries no subject alternative name — a DMZ box has no
-  stable hostname at issue time — so hostname verification cannot apply, and
-  chain validity alone would accept any holder of a control-plane certificate,
-  which includes every other runner in the fleet.
-
-  A gateway refuses a configuration **older** than the one it holds. The
-  version is a monotonic generation; applying a push that lost a race would
-  roll it back onto a stale roster, serving a runner the hub has since revoked.
 - **Caller identity inside the flow.** The gateway stamps the principal and the
   runner receives it, but nothing yet binds it into the flow document — that
   needs the flow-variable model ADR-0031 leaves open. Until then the principal

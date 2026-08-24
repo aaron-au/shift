@@ -79,8 +79,9 @@ type DispatchHandler struct {
 	// wire tests need no TLS.
 	peerID func(*http.Request) string
 	// tokenSHA256 is the hex SHA-256 of the shared secret a runner must
-	// present. Empty means the endpoints are UNAUTHENTICATED, which is only
-	// tenable on a loopback bind — see RequireAuth.
+	// present. Empty means the endpoints carry no bearer check, which is only
+	// tenable on a loopback bind; off-loopback the client certificate is the
+	// credential, and gatewayd will not start without one.
 	tokenSHA256 string
 }
 
@@ -134,10 +135,11 @@ func (d *DispatchHandler) Authenticated() bool { return d.tokenSHA256 != "" }
 // handed real inbound payloads, and can deliver forged responses to real
 // callers — interception and response-forgery from one open port.
 //
-// The shared secret here is an INTERIM measure. ADR-0038 §6a specifies mutual
-// TLS with a per-gateway identity bundle, which additionally authenticates the
-// gateway TO the runner and removes the shared-secret distribution problem.
-// This exists so that the window before that lands is not "an open port".
+// The shared secret here is a LOOPBACK affordance and nothing more. Mutual
+// TLS is what authenticates this listener (ADR-0038 §6a, ADR-0049), and it
+// also authenticates the gateway TO the runner, which a secret cannot do.
+// `gatewayd` refuses to start if the secret is set on a non-loopback control
+// bind, so a deployment cannot end up relying on it here.
 func (d *DispatchHandler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/gw/poll", d.authed(d.poll))
 	mux.HandleFunc("POST /api/v1/gw/deliver/{id}", d.authed(d.deliver))

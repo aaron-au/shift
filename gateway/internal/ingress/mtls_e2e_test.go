@@ -15,21 +15,20 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/aaron-au/shift/gateway/internal/adopt"
 	"github.com/aaron-au/shift/gateway/internal/config"
-	"github.com/aaron-au/shift/gateway/internal/identity"
 	"github.com/aaron-au/shift/gateway/internal/ingress"
 	"github.com/aaron-au/shift/gateway/internal/runners"
 )
 
-// ADR-0041 end to end, with NO stand-ins: a real TLS control listener built
-// from a real identity bundle, real client certificates, and the default
-// peer-id path (the certificate subject) rather than an injected function.
+// ADR-0041 end to end, with NO stand-ins: a real TLS control listener, built
+// by the same adopt.State the binary uses, real client certificates, and the
+// default peer-id path (the certificate subject) rather than an injected
+// function.
 //
 // The other tests in this package inject WithPeerID, which proves the ROSTER
 // logic but leaves the join between "who TLS says you are" and "what the hub
@@ -38,13 +37,6 @@ import (
 // client certificate, every one of those tests would still pass.
 func TestMutualTLSEndToEnd(t *testing.T) {
 	ca := newTestCA(t)
-	gwDir := t.TempDir()
-	writeGatewayBundle(t, gwDir, ca, "gw-1")
-
-	bundle, err := identity.Load(gwDir)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	// The hub's roster: rnr-prod is production, rnr-dev is not. Neither runner
 	// is told this, and neither can influence it.
@@ -72,7 +64,7 @@ func TestMutualTLSEndToEnd(t *testing.T) {
 	ingress.NewDispatch(reg, nil, "").WithLabels(cfg.LabelsFor).Routes(mux)
 
 	ctrl := httptest.NewUnstartedServer(mux)
-	ctrl.TLS = bundle.ServerTLS()
+	ctrl.TLS = gatewayControlTLS(t, ca, "gw-1")
 	ctrl.StartTLS()
 	defer ctrl.Close()
 
@@ -151,17 +143,11 @@ func TestMutualTLSEndToEnd(t *testing.T) {
 // interception, and it is silent.
 func TestRunnerRefusesAnUnverifiableGateway(t *testing.T) {
 	ca := newTestCA(t)
-	dir := t.TempDir()
-	writeGatewayBundle(t, dir, ca, "gw-1")
-	bundle, err := identity.Load(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	mux := http.NewServeMux()
 	ingress.NewDispatch(runners.New(), nil, "").Routes(mux)
 	ctrl := httptest.NewUnstartedServer(mux)
-	ctrl.TLS = bundle.ServerTLS()
+	ctrl.TLS = gatewayControlTLS(t, ca, "gw-1")
 	ctrl.StartTLS()
 	defer ctrl.Close()
 
@@ -301,7 +287,9 @@ func (c *testCA) pool() *x509.CertPool {
 	return p
 }
 
-func (c *testCA) issue(tb testing.TB, cn string, usage x509.ExtKeyUsage, dns []string, ips []net.IP) tls.Certificate {
+// clientCert issues a runner identity. The runner id IS the subject common
+// name — the one field the runner cannot choose for itself.
+func (c *testCA) clientCert(tb testing.TB, runnerID string) tls.Certificate {
 	tb.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -309,15 +297,11 @@ func (c *testCA) issue(tb testing.TB, cn string, usage x509.ExtKeyUsage, dns []s
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(time.Now().UnixNano()),
-		Subject:      pkix.Name{CommonName: cn},
+		Subject:      pkix.Name{CommonName: runnerID},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(24 * time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{usage},
-		DNSNames:     dns,
-		// IPs belong in IPAddresses; an IP left in DNSNames is ignored by
-		// verification, which then fails with "no IP SANs".
-		IPAddresses: ips,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.cert, &key.PublicKey, c.key)
 	if err != nil {
@@ -337,30 +321,73 @@ func (c *testCA) issue(tb testing.TB, cn string, usage x509.ExtKeyUsage, dns []s
 	return pair
 }
 
-// clientCert issues a runner identity. The runner id IS the subject common
-// name — the one field the runner cannot choose for itself.
-func (c *testCA) clientCert(tb testing.TB, runnerID string) tls.Certificate {
+// signCSR issues the certificate the hub would issue for a gateway's request,
+// naming it by the hub-assigned id in the common name.
+//
+// A real hub-issued gateway certificate carries no SAN — a DMZ box has no
+// stable hostname at issue time — but these tests dial 127.0.0.1 with an
+// ordinary client, so the loopback names are present here to keep the runner
+// side of the test about roster placement rather than about hostname
+// verification. The runner's own pin over the common name is covered in
+// runner/internal/gwclient.
+func (c *testCA) signCSR(tb testing.TB, csrDER []byte, commonName string) []byte {
 	tb.Helper()
-	return c.issue(tb, runnerID, x509.ExtKeyUsageClientAuth, nil, nil)
-}
-
-func writeGatewayBundle(tb testing.TB, dir string, ca *testCA, gatewayID string) {
-	tb.Helper()
-	srv := ca.issue(tb, gatewayID, x509.ExtKeyUsageServerAuth,
-		[]string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")})
-	key, err := x509.MarshalECPrivateKey(srv.PrivateKey.(*ecdsa.PrivateKey))
+	req, err := x509.ParseCertificateRequest(csrDER)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	files := map[string][]byte{
-		identity.CertFile: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate[0]}),
-		identity.KeyFile:  pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: key}),
-		identity.CAFile:   pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.der}),
-		identity.IDFile:   []byte(gatewayID + "\n"),
+	if err := req.CheckSignature(); err != nil {
+		tb.Fatal(err)
 	}
-	for name, data := range files {
-		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
-			tb.Fatal(err)
-		}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: commonName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		// Server to a polling runner, client to the hub — the gateway is both.
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		DNSNames:    []string{"localhost"},
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
 	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.cert, req.PublicKey, c.key)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+// gatewayControlTLS builds the control listener's TLS configuration the way
+// gatewayd builds it: adopt.State, adopted with a real issued certificate,
+// then ControlTLS.
+//
+// It goes through adoption rather than assembling a tls.Config here on
+// purpose. The listener's posture — which certificate it serves, whether it
+// demands a client certificate, which CAs verify one — is decided inside
+// adopt, and a test that rebuilt that decision would pass while the shipping
+// one was wrong.
+func gatewayControlTLS(tb testing.TB, ca *testCA, gatewayID string) *tls.Config {
+	tb.Helper()
+	st, err := adopt.Open(tb.TempDir(), "")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	csr, err := st.CSR()
+	if err != nil {
+		tb.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.der})
+	if err := st.Install(adopt.Adoption{
+		GatewayID: gatewayID,
+		CertPEM:   ca.signCSR(tb, csr, gatewayID),
+		// One test CA stands in for both control CAs. Role attribution by
+		// issuer is adopt's own test's subject; what matters here is that a
+		// runner's certificate verifies at all.
+		GatewayCA:  caPEM,
+		RunnerCA:   caPEM,
+		HubSubject: "hub",
+	}); err != nil {
+		tb.Fatal(err)
+	}
+	return st.ControlTLS()
 }
