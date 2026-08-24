@@ -228,7 +228,7 @@ a filter. The contract, and why each part is the way it is:
 | Decimals are exact in-script | `qty * price` on money is exact; mixing a decimal with a float is **refused**, and division points at `.rescale(n)` rather than rounding silently. |
 | Errors carry no payload to the hub | The interpreter backtrace quotes values; that text would travel in an execution report. The hub gets step id and error class, detail goes to the sampler. |
 | Config and secrets are out of scope | Otherwise a flow author gains an exfiltration path for every secret the node uses. |
-| **Off unless `SHIFT_ALLOW_CODE_STEPS=1`** | The sandbox bounds blast radius, not *authority*. While the hub is open-access (RBAC = issue #16), anyone who can author a flow could otherwise run code on a runner. Fail closed; the refusal names the setting. |
+| **Off unless `SHIFT_ALLOW_CODE_STEPS=1`** | The sandbox bounds blast radius, not *authority*. ADR-0054 now bounds who may author a code step at all (`flows:write`, which closed issue #16), but the two answer different questions and the sandbox still assumes the author is not trusted. Fail closed; the refusal names the setting. |
 
 The evaluator lives in `runner/internal/starlarkop` and attaches through the
 engine's public `Pipeline.Apply`, so `engine` stays stdlib-only and never learns

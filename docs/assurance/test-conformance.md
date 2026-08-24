@@ -25,6 +25,7 @@ See [`README.md`](README.md) for the rules. The load-bearing one:
 |---|---|---|---|---|
 | 1 | 2026-08-09 | `4e908b5` | All 7 modules vs every ADR marked accepted/built | Enumerated 1519 `func Test*`, 5 fuzz targets, 7 bench files, 5 e2e scenarios; cross-read against the 40 built ADRs; checked `Makefile`/`ci.yml`/`coverage.thresholds` for what actually gates. Findings TC-001…TC-016. |
 | 2 | 2026-08-12 | (this branch) | All 7 modules, via the static gate rather than the test surface | Enabled 21 correctness linters (`exhaustive`, `errchkjson`, `musttag`, `canonicalheader`, `sloglint`, `mirror`, `recvcheck`… — see `docs/dev/05-conventions.md`) and uncapped issue counts, then triaged every finding. Method note: **a linter is a sweep instrument.** It reads what the tests cannot — the switch that compiles and is wrong. `exhaustive` alone surfaced 47 switches; 45 were genuinely total and now say so, one was TC-041, one was `leaseloop` comparing `task.State` against string literals. Findings TC-041. |
+| 3 | 2026-08-24 | (this branch) | Documentation against code, rather than code against the ADRs | A reconciliation, not a sweep, and it is here because rule 5 says every pass gets logged. Every status claim in this register, in `docs/dev/10-testing.md` §12, in `docs/security/threat-model.md` and in `README.md` was read against the code on `main` after ADR-0053, ADR-0054 and ADR-0055 landed. Most of the drift flattered nothing and simply lagged. One ran the other way and mattered: the threat model was still telling operators that a runner credential resolves every secret in the account, after ADR-0055 had made that false. The pass also turned up a gap nobody had written down, that `flows:write` plus `exec:run` reaches any secret in the account by enqueueing an explicitly-versioned draft, which is now a row in the threat model's gap table. No register row moved and no test changed. |
 
 **Open / closed:** see the status column. Rows TC-017/TC-018 were opened by the
 sweep that closed TC-003 — a register that never grows is a register nobody is
@@ -171,6 +172,13 @@ at the API means "task-id-keyed" at the sink.
 ### 2d. Opened by a later sweep
 
 Rows raised while closing an earlier one. Numbered from where §2a left off.
+
+**TC-048 and TC-049 were never issued.** The sequence jumps from TC-047 to
+TC-050, and no row has ever carried either id (`git log -S TC-048 -- docs/`
+returns nothing). Recorded because [`README.md`](README.md) rule 4 makes ids
+stable and rows append-only, so a gap otherwise reads as two rows somebody
+deleted. Do not reuse them: an id that once meant nothing is cheaper than an id
+that meant two different things.
 
 | ID | Claim / ADR | Evidence today | Gap | Status |
 |---|---|---|---|---|
@@ -654,7 +662,20 @@ exists to catch. Discovery is design-time only; at run time the compiled
 validator is built with the plan, so there is no fetch and the per-record cost
 is evaluation alone.
 
-Still todo, and only closable once the node is built.
+**What is still todo is the studio, not the node.** Corrected 2026-08-24; this
+line said "only closable once the node is built" for thirteen days after the
+node was built. The node has run end to end since 2026-08-11. `pkg/flowdoc`
+validates it and compiles its schema through `engine/schema` at publish,
+`runner/internal/service/verify.go` executes the two-arm partition, and TC-025
+and TC-026 hold both halves.
+
+What has no surface is authoring one. The builder palette in
+`hub/internal/api/ui.html` offers tee, router and merge and no `verify`, so the
+node is written into the flow document by hand. It needs a schema editor and a
+"seed from this connector's declared schema" action, and ADR-0018 already ships
+the descriptor the second one would read. That is UI work on a mechanism that
+already runs, not an unproven invariant, so it belongs on the studio backlog
+rather than in this register.
 
 ### 2b. ADR-specific invariants
 

@@ -19,8 +19,8 @@ Exit: register and guides agree with code on main. No invariant claim changes wi
 
 ## C2: TC-007b, migrations against a populated database [M] [CORE]
 
-Land before C4, so migration 0026 arrives under the immutability regime.
-Refs: register TC-007 row, hub half. `Store.Migrate` has only ever been applied to an empty database; 25 released migration files.
+Land before C4, so migration 0027 arrives under the immutability regime.
+Refs: register TC-007 row, hub half. `Store.Migrate` has only ever been applied to an empty database; 26 released migration files.
 Files: new test in `hub/internal/store` using `pgtest`; `hub/internal/store/migrations/` read-only.
 
 Work: seed a populated v(N-1) database (apply 0001 through the previous head, insert representative rows in every table), apply the head migration, assert data and constraints survive. Second half: a migration-file immutability check, recorded digests per released file, a changed file fails the test. That makes "migrations are production code" (ADR-0006) enforceable rather than aspirational.
@@ -41,7 +41,7 @@ Exit: five consecutive clean full `make test` runs under normal parallel load. R
 
 The biggest C item. Depends on C2 (immutability regime first).
 Refs: ADR-0030. The gateway-route selector half is built; the hub lease half is not. `Store.Claim` filters only `account_id` plus the test tier, so any runner in an account claims any task. The ADR already specifies the shape: `runners.groups text[] DEFAULT '{default}'` with a GIN index, `target_group` on the work.
-Files: new migration `0026`, `hub/internal/store/{queue.go,runners.go,flows.go}`, `hub/internal/api` (deploy-time validation), `runner/internal/{hubclient,leaseloop}` (declare groups at startup), `hub/e2e` placement test.
+Files: new migration `0027` (0026 is `0026_execution_intents.sql`, landed in Phase 0), `hub/internal/store/{queue.go,runners.go,flows.go}`, `hub/internal/api` (deploy-time validation), `runner/internal/{hubclient,leaseloop}` (declare groups at startup), `hub/e2e` placement test.
 
 Work order: migration, then the group predicate in `Claim`, then runner group declaration, then deploy-time validation. Two diagnostics: "no runner in this group" named at deploy time, and a legible task-level diagnostic when a group empties after deploy (a task should say why it is not being claimed, not sit silently).
 
