@@ -20,7 +20,7 @@ Phase 0 (days 1-2, one agent or the human)
 
 Cross-stream edges:
   A2 before C5          A2 owns engine/format/ndjson this sprint; C5's ndjson cases wait
-  C2 before C4          immutability check must exist before migration 0026 lands
+  C2 before C4          immutability check must exist before migration 0027 lands
   A4 blocks C7 picks    C7 must not pick the spill/governor sweep items while A4 is open
 ```
 
@@ -34,7 +34,7 @@ Check this table before touching a file another stream owns.
 |---|---|---|
 | `engine/format/ndjson/*` | Stream A | C5 and C6 exclude ndjson entirely |
 | `engine/spill/`, `engine/mem/` | Stream A (A4) | C7 avoids the spill-exhaustion and governor-drift picks |
-| `hub/internal/store/migrations/` | Stream C (owns 0026) | if B needs a migration it renumbers behind C's at rebase |
+| `hub/internal/store/migrations/` | Stream C (owns 0027) | 0026 was already taken by `0026_execution_intents.sql` in Phase 0; C4's group migration is **0027**. If B needs a migration it renumbers behind C's at rebase |
 | `hub/internal/api/routesweep_test.go` | Stream B (B1) | C never touches it |
 | `docs/assurance/test-conformance.md` | all streams append | append-only; merge conflicts resolved by union, never by dropping a row |
 
