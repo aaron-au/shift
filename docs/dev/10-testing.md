@@ -235,12 +235,6 @@ None would ever arrive as a bug report. Techniques that find them:
 - **Batch lifetime:** `engine/batchtest` destroys each batch the instant its
   lifetime ends. Note the lesson inside the tool: poisoning must **release the
   chunks as well as scribble them**, because reuse alone hides the bug.
-- **Payload in errors:** `engine/payloadtest.AssertFree(t, err, marker)` fails
-  if an error quotes the data it rejected. Two properties are worth copying:
-  it fails on a **nil error** (a case whose input was quietly accepted asserted
-  nothing), and it fails on any 8-byte **run** of the marker, because clipping
-  a leaky message to its first bytes is the obvious fix and leaves a customer's
-  card number in the database anyway. See §12.
 - **Reservations:** a task that terminates must return its admission slot
   *however* it ended. Assert both endings — cut off by the ceiling and finishing
   normally. A task that ends but keeps its slot is a leak with extra steps.
@@ -283,23 +277,7 @@ diagnosed either.
 - **Never pipe a gate through `grep`.** A filtered `make leaks` hid a real
   gitleaks failure. Run gates bare and read the tail.
 - **`golangci-lint cache clean` before `make check`** — a stale cache hides
-  findings the pre-push hook then rejects. It also **invents** them: enabling
-  new linters against a warm cache produced 15 phantom `SA5011` "possible nil
-  pointer dereference" reports across `hub` and `gateway`, every one of them a
-  `t.Fatal` guard staticcheck understands perfectly well on a cold run. A
-  finding that survives `cache clean` is real; one that does not was never
-  there. Do not "fix" the second kind.
-- **A coverage drop can mean the measurement broke, not the tests.** TC-037
-  replaced `os.Environ()` at connector spawn with an allowlist. `sdk/host`'s
-  tests re-exec their own binary as the connector child, and that binary reports
-  what it ran through **`GOCOVERDIR`** — which is not on the allowlist, correctly.
-  So `sdk.Serve`'s prologue kept executing and stopped being counted: 85.5% →
-  80.2%, nine statements, no test removed and no behaviour changed. The fix is to
-  pass `GOCOVERDIR` in the test's own `LaunchOptions.Env`, **not** to add it to
-  the allowlist — that list is a security boundary and test plumbing does not
-  belong in it. Before lowering a floor, check that the uncovered lines are
-  really unexecuted rather than merely unreported: diff the two profiles and read
-  which blocks changed.
+  findings the pre-push hook then rejects.
 - **A coverage failure is a question, not a number.** `engine/stream` dropped
   below its floor because `SpillBuffer`'s **spill path had never executed in any
   test** — the only thing exercising it stayed under the governor budget. The
@@ -353,24 +331,13 @@ ones already answered carry their register row so they are not re-litigated.
 - [ ] **Secrets in error strings** — a resolved secret appearing in an error,
       a log line, or an error-handler record. Redaction exists; is it asserted on
       every path that can carry a value?
-- [x] **Payload never at the hub** — TC-013 ✅ for a run that SUCCEEDS, TC-036 ✅
-      for one that FAILS. The second was the leak: an error message is the one
-      string a runner must send the hub, and the engine quoted the value it
-      rejected. Re-ask it whenever a new report field is added, and note the
-      rule the engine now follows (`engine/record/parseerr.go`): field, row,
-      column and wanted KIND are metadata; the value is not.
-- [ ] **Connector error text is third-party** — ours is swept by TC-036, but a
-      connector nobody here wrote returns an arbitrary string that the runner
-      forwards verbatim. The residual: is there a shape (length cap plus a
-      sampler-side `detail` channel) that keeps a partner's diagnosis without
-      putting it in the control plane?
+- [ ] **Payload never at the hub** — TC-013 ✅ for capture; re-ask it whenever a
+      new report field is added. Field names and rule ids are metadata; values
+      are not.
 - [ ] **Authorisation, once RBAC lands (issue #16)** — every route, every role,
       including the negative cases. The route sweep is the mechanism.
 - [x] Path/name handling from remote listings — TC-023 ✅
-- [x] SSRF guards on outbound connectors — `pkg/httpsec`, per-connector dial
-      guards, and the guard's own escape hatch: `allow_local` is a request in the
-      flow, granted only by the deployment (`SHIFT_ALLOW_LOCAL_EGRESS`) — TC-046 ✅,
-      TC-047 ✅
+- [x] SSRF guards on outbound connectors — `pkg/httpsec`, per-connector dial guards
 - [x] Untrusted-input fuzzing — TC-003 ✅, TC-017 ✅
 - [ ] **Supply chain** — signature verification fail-closed is tested; is
       *downgrade* (an older signed version) refused where it should be?
